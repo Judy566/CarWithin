@@ -22,12 +22,16 @@ internal object AppUpdater {
     private const val BRANCH = "main"
     private const val META = "https://raw.githubusercontent.com/$REPO/$BRANCH/update.json"
 
-    /** 前缀为空是直连；两个镜像是把整条 URL 拼在域名后面。 */
+    /** 镜像优先：gh-proxy → ghproxy → 直连。直连只作兜底，国内它最容易超时。 */
     val channels: List<Pair<String, String>> = listOf(
-        "" to "GitHub 直连",
         "https://gh-proxy.com/" to "gh-proxy.com",
         "https://ghproxy.net/" to "ghproxy.net",
+        "" to "GitHub 直连",
     )
+
+    /** 本次检查命中的渠道，只在内存里，用来让随后的下载先走同一家。 */
+    @Volatile
+    private var preferred: String? = null
 
     data class Info(
         val versionCode: Int,
@@ -42,14 +46,12 @@ internal object AppUpdater {
     class Failure(message: String) : IOException(message)
 
     fun check(): Info {
+        preferred = null
         var last: Exception? = null
         for ((prefix, name) in channels) {
             try {
                 val info = fetch(prefix + META + "?t=" + System.currentTimeMillis(), name)
-                if (info.versionCode <= BuildConfig.VERSION_CODE) {
-                    // 已经是最新，不必再试别的渠道。
-                    return info
-                }
+                preferred = name
                 return info
             } catch (e: Exception) {
                 last = e
@@ -58,8 +60,15 @@ internal object AppUpdater {
         throw Failure("三个渠道都取不到 update.json：" + (last?.message ?: "未知错误"))
     }
 
+    /** 下载顺序：刚才检查命中的镜像排第一，其余按原顺序兜底。 */
+    private fun downloadOrder(): List<Pair<String, String>> {
+        val hit = channels.filter { it.second == preferred }
+        return hit + channels.filter { it.second != preferred }
+    }
+
     private fun fetch(url: String, channel: String): Info {
-        val text = http(url, 8000, 15000)
+        // 镜像正常 1 秒内返回，连接 4 秒、读 8 秒足够；ghproxy 偶发 5 秒也能过。
+        val text = http(url, 4000, 8000)
         val json = JSONObject(text)
         val code = json.optInt("versionCode", 0)
         if (code <= 0) throw Failure("update.json 缺少 versionCode")
@@ -95,7 +104,7 @@ internal object AppUpdater {
         val folder = File(context.filesDir, "update").apply { mkdirs() }
         val target = File(folder, "CarWithin-${info.versionName}.apk")
         var last: Exception? = null
-        for ((prefix, name) in channels) {
+        for ((prefix, name) in downloadOrder()) {
             try {
                 val url = prefix + info.apkUrl
                 val connection = URL(url).openConnection() as HttpURLConnection

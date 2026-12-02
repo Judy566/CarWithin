@@ -2,7 +2,7 @@
 
 本仓库是 [xmz28/CarWithin](https://github.com/xmz28/CarWithin) 的**二次开发分支**，只维护 Android 端，主线是春风 CFMOTO 仪表的手机投屏（PXC 会话）。
 
-原版是 iOS + Android 双端项目：在同一台 iPhone 上跑本机 CarPlay，也可以把画面送到局域网设备或兼容仪表。本仓库保留原版 `App/`（iOS）作为协议参考，实际改动集中在 `android/`。
+原版是 iOS + Android 双端项目（在同一台 iPhone 上跑本机 CarPlay）。本仓库只保留 Android 端，已移除了上游的 iOS 工程、SwiftPM 包与 iOS 构建文档；需要 iOS 侧请回上游仓库。
 
 - 上游原版：https://github.com/xmz28/CarWithin（AGPL-3.0）
 - 本仓库：https://github.com/Judy566/CarWithin

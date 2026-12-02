@@ -2,11 +2,13 @@
 
 **简体中文** · [English](README.en.md) · [CarWithin 项目首页](../README.md)
 
+> 本仓库是 [xmz28/CarWithin](https://github.com/xmz28/CarWithin)（AGPL-3.0）的 Android 二次开发分支。
+
 CarWithin 在同一台 Android 手机上接收系统 CarLife 画面，支持手机预览、触控回传和仪表投屏：九号、台铃、极核走 Wi-Fi Direct，春风走仪表热点的 PXC 会话。
 
 ## 下载与安装
 
-从 [GitHub Releases](https://github.com/xmz28/CarWithin/releases) 下载带有 Android APK 附件的版本，在手机上打开 APK 并按系统提示安装。最低安装目标为 Android 8.0（API 26）。同机 CarLife 还需要手机自带兼容的车联组件，首版以 OPPO Car+ 为测试环境。其他手机、系统版本和 Car+ 版本需要独立验证。
+从 [GitHub Releases](https://github.com/Judy566/CarWithin/releases) 下载带有 Android APK 附件的版本，在手机上打开 APK 并按系统提示安装。最低安装目标为 Android 8.0（API 26）。同机 CarLife 还需要手机自带兼容的车联组件，首版以 OPPO Car+ 为测试环境。其他手机、系统版本和 Car+ 版本需要独立验证。
 
 ## 开始使用
 

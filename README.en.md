@@ -2,7 +2,7 @@
 
 This repository is a **fork** of [xmz28/CarWithin](https://github.com/xmz28/CarWithin), focused on the Android side and on projecting the phone screen to CFMOTO instrument clusters over the private PXC session.
 
-The upstream project targets iOS + Android: it runs CarPlay locally on an iPhone and can also send the picture to LAN devices or supported dashboards. The original `App/` (iOS) sources are kept here as a protocol reference; all changes live in `android/`.
+The upstream project targets iOS + Android (it runs CarPlay locally on an iPhone). This fork keeps the Android side only: the iOS project, SwiftPM package and iOS build docs from upstream have been removed — see the upstream repository for iOS.
 
 - Upstream: https://github.com/xmz28/CarWithin (AGPL-3.0)
 - This fork: https://github.com/Judy566/CarWithin
