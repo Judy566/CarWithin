@@ -1,6 +1,6 @@
 package com.example.carwithin;
 
-public record StreamProfile(int width, int height, int fps, int bitrate, int rotation, Scale scale, Codec codec, int jpegQuality, Transport transport) {
+public record StreamProfile(int width, int height, int fps, int bitrate, int rotation, Scale scale, Codec codec, int jpegQuality, Transport transport, boolean manualSize) {
     /** Temporary product gate. Set true to restore Ninebot 4.3 UI, preset and saved profiles. Protocol sources stay intact. */
     public static final boolean NINEBOT_JPEG43_ENABLED = true;
     public boolean isAvailable(){return NINEBOT_JPEG43_ENABLED || codec!=Codec.JPEG || transport==Transport.TAILING_TCP;}
@@ -9,6 +9,9 @@ public record StreamProfile(int width, int height, int fps, int bitrate, int rot
     /** DIRECT sends the private RTP straight to UDP 5012 (five-inch / 4.3-inch). KCP wraps it in
      *  the ikcp conv=3 reliable layer the seven-inch meter requires on the same port. */
     public enum Transport { DIRECT, KCP, TAILING_TCP, ZEEHO_TCP, CFMOTO_TCP }
+    public StreamProfile(int width,int height,int fps,int bitrate,int rotation,Scale scale,Codec codec,int jpegQuality,Transport transport) {
+        this(width,height,fps,bitrate,rotation,scale,codec,jpegQuality,transport,false);
+    }
     public StreamProfile(int width,int height,int fps,int bitrate,int rotation,Scale scale) {
         this(width,height,fps,bitrate,rotation,scale,Codec.H264,80,Transport.DIRECT);
     }
@@ -36,6 +39,10 @@ public record StreamProfile(int width, int height, int fps, int bitrate, int rot
     /** 春风 6.2 寸原生 1024×515，按 1024×516 编码。车联画布是 1024×576，
      *  横向宽度本来就一致，改 STRETCH 只做纵向压缩（576→516，约 10%）即可不裁不丢内容。 */
     public static StreamProfile cfmoto62(){return new StreamProfile(1024,516,30,4500000,0,Scale.STRETCH,Codec.H264,80,Transport.CFMOTO_TCP);}
+    /** 其它 PXC 车型：尺寸、帧率、码率都等仪表在媒体配置里报，0 表示“自动”，仅作握手前的占位值。 */
+    public static StreamProfile pxcAuto(){return new StreamProfile(1024,600,0,0,0,Scale.STRETCH,Codec.H264,80,Transport.CFMOTO_TCP);}
+    /** 其它 PXC 车型手动画布：宽高由用户填，帧率/码率仍跟仪表；manualSize=true 表示编码尺寸也要按它来。 */
+    public static StreamProfile pxcManual(int width,int height){return new StreamProfile(width,height,0,0,0,Scale.STRETCH,Codec.H264,80,Transport.CFMOTO_TCP,true);}
     public String label(){return transport==Transport.CFMOTO_TCP?(width==800?"春风 5 寸 H.264 / PXC":"春风 6.2 寸 H.264 / PXC"):transport==Transport.ZEEHO_TCP?"极核 6.2 寸 H.264 / TCP":transport==Transport.TAILING_TCP?"台铃 4.3 寸 JPEG / TCP":codec==Codec.JPEG?"九号 4.3 寸 JPEG（测试）":transport==Transport.KCP?"九号 7 寸 H.264 / KCP（实验）":"九号 H.264";}
     public String encode(){return width+","+height+","+fps+","+bitrate+","+rotation+","+scale.ordinal()+","+codec.ordinal()+","+jpegQuality+","+transport.ordinal();}
     public static StreamProfile decode(String text) {
@@ -59,15 +66,25 @@ public record StreamProfile(int width, int height, int fps, int bitrate, int rot
         if(transport==Transport.CFMOTO_TCP && codec!=Codec.H264)throw new IllegalArgumentException("春风PXC模式仅支持H.264");
         if(width<64||height<64||width>1920||height>1920||(long)width*height>2073600||width%2!=0||height%2!=0)
             throw new IllegalArgumentException("宽高须为64–1920之间的偶数，总像素不超过1920×1080");
-        if(fps<5||fps>30||bitrate<250000||bitrate>8000000||rotation%90!=0||rotation<0||rotation>270||scale==null||codec==null||transport==null||jpegQuality<30||jpegQuality>95)
-            throw new IllegalArgumentException("帧率5–30，码率250–8000kbps，旋转0/90/180/270度");
+        // fps=0 / bitrate=0 是“跟随仪表”的自动标记，只在 PXC 会话里由媒体配置填上，其它传输仍要求显式值。
+        boolean auto = transport==Transport.CFMOTO_TCP && (fps==0||bitrate==0);
+        if(!auto && (fps<5||fps>30||bitrate<250000||bitrate>8000000)) throw new IllegalArgumentException("帧率5–30，码率250–8000kbps，旋转0/90/180/270度");
+        if(auto && (fps<0||fps>30||bitrate<0||bitrate>8000000)) throw new IllegalArgumentException("自动档只允许 fps/码率留 0 或落在 5–30 / 250–8000kbps");
+        if(rotation%90!=0||rotation<0||rotation>270||scale==null||codec==null||transport==null||jpegQuality<30||jpegQuality>95)
+            throw new IllegalArgumentException("旋转0/90/180/270度，画质30–95");
     }
     /** Output placement in display coordinates, independent of Android so scaling can be tested. */
     public float[] rect(int sourceWidth,int sourceHeight) {
-        if(sourceWidth<=0||sourceHeight<=0)throw new IllegalArgumentException("源尺寸无效");
+        return rect(sourceWidth,sourceHeight,width,height);
+    }
+    /** 按真实画布尺寸算放置区域：会话协商出来的编码画布可能和预设不同（例如仪表报 1024×600）。 */
+    public float[] rect(int sourceWidth,int sourceHeight,int targetWidth,int targetHeight) {
+        if(sourceWidth<=0||sourceHeight<=0||targetWidth<=0||targetHeight<=0)
+            throw new IllegalArgumentException("源或目标尺寸无效");
         int w=rotation%180==0?sourceWidth:sourceHeight,h=rotation%180==0?sourceHeight:sourceWidth;
-        if(scale==Scale.STRETCH)return new float[]{0,0,width,height};
-        float ratio=scale==Scale.FIT?Math.min((float)width/w,(float)height/h):Math.max((float)width/w,(float)height/h);
-        float rw=w*ratio,rh=h*ratio;return new float[]{(width-rw)/2,(height-rh)/2,(width+rw)/2,(height+rh)/2};
+        if(scale==Scale.STRETCH)return new float[]{0,0,targetWidth,targetHeight};
+        float ratio=scale==Scale.FIT?Math.min((float)targetWidth/w,(float)targetHeight/h):Math.max((float)targetWidth/w,(float)targetHeight/h);
+        float rw=w*ratio,rh=h*ratio;
+        return new float[]{(targetWidth-rw)/2,(targetHeight-rh)/2,(targetWidth+rw)/2,(targetHeight+rh)/2};
     }
 }

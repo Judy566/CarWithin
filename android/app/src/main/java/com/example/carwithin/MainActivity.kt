@@ -22,6 +22,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.widthIn
@@ -351,21 +353,87 @@ class MainActivity : ComponentActivity() {
                                     Rule()
                                     var expanded by remember { mutableStateOf(false) }
                                     Box {
-                                        Setting(ImageVector.vectorResource(R.drawable.ic_frame_speed), Indigo, "画面帧率", "${state.fps} FPS",
+                                        Setting(ImageVector.vectorResource(R.drawable.ic_frame_speed), Indigo, "画面帧率",
+                                            if (state.fps == 0) "自动 · 跟仪表" else "${state.fps} FPS（上限）",
                                             enabled = idle) { expanded = true }
                                         DropdownMenu(expanded, { expanded = false }) {
-                                            listOf(20, 25, 30).forEach { fps ->
-                                                DropdownMenuItem(text = { Text("$fps FPS") }, onClick = {
-                                                    service?.selectFps(fps)
-                                                    expanded = false
-                                                })
+                                            listOf(0, 20, 25, 30).forEach { fps ->
+                                                DropdownMenuItem(
+                                                    text = { Text(if (fps == 0) "自动 · 跟仪表" else "$fps FPS") },
+                                                    onClick = {
+                                                        service?.selectFps(fps)
+                                                        expanded = false
+                                                    },
+                                                )
                                             }
                                         }
                                     }
-                                    Text("用于本机 CarLife 与九号 5 寸。其他仪表使用各自的投屏预设。",
-                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    if (state.model.autoProfile) {
+                                        val owner = service
+                                        var editCanvas by remember { mutableStateOf(false) }
+                                        var canvasW by remember { mutableStateOf("") }
+                                        var canvasH by remember { mutableStateOf("") }
+                                        Rule()
+                                        Setting(Icons.Outlined.Settings, Indigo, "分辨率（宽×高）",
+                                            owner?.let {
+                                                val w = it.savedCanvasWidth()
+                                                val h = it.savedCanvasHeight()
+                                                if (w > 0 && h > 0) "$w×$h" else "自动 · 由仪表决定"
+                                            } ?: "自动 · 由仪表决定",
+                                            enabled = idle && owner != null) {
+                                            canvasW = owner?.savedCanvasWidth()?.takeIf { it > 0 }?.toString().orEmpty()
+                                            canvasH = owner?.savedCanvasHeight()?.takeIf { it > 0 }?.toString().orEmpty()
+                                            editCanvas = true
+                                        }
+                                        if (editCanvas && owner != null) {
+                                            AlertDialog(
+                                                onDismissRequest = { editCanvas = false },
+                                                title = { Text("分辨率（宽×高）") },
+                                                text = {
+                                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                        Text("编码与 CarLife 画布都用这个尺寸；不改时按仪表上报的尺寸走。画面不满屏时可用它试 1024×600、800×480 这类数值。",
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                        OutlinedTextField(
+                                                            value = canvasW,
+                                                            onValueChange = { canvasW = it.filter(Char::isDigit).take(4) },
+                                                            singleLine = true,
+                                                            label = { Text("宽") },
+                                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                                        )
+                                                        OutlinedTextField(
+                                                            value = canvasH,
+                                                            onValueChange = { canvasH = it.filter(Char::isDigit).take(4) },
+                                                            singleLine = true,
+                                                            label = { Text("高") },
+                                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                                        )
+                                                    }
+                                                },
+                                                confirmButton = {
+                                                    TextButton(onClick = {
+                                                        val w = canvasW.toIntOrNull()
+                                                        val h = canvasH.toIntOrNull()
+                                                        if (w == null || h == null) {
+                                                            owner.record("请输入完整的宽和高")
+                                                        } else {
+                                                            owner.setCanvasSize(w, h)
+                                                            editCanvas = false
+                                                        }
+                                                    }) { Text("保存") }
+                                                },
+                                                dismissButton = {
+                                                    Row {
+                                                        TextButton(onClick = {
+                                                            owner.clearCanvasSize()
+                                                            editCanvas = false
+                                                        }) { Text("跟随自动") }
+                                                        TextButton(onClick = { editCanvas = false }) { Text("取消") }
+                                                    }
+                                                },
+                                            )
+                                        }
+                                    }
                                 }
                                 Group("项目") {
                                     Setting(Icons.Outlined.Build, Indigo, "诊断与实验") { page = Page.DIAGNOSTICS }
@@ -744,7 +812,7 @@ class MainActivity : ComponentActivity() {
                     service.refreshCfmoto()
                 }
                 Rule()
-                Setting(Icons.Outlined.Settings, Indigo, "自动连接车机 Wi-Fi",
+                Setting(Icons.Outlined.Settings, Indigo, "手动连接车机 Wi-Fi",
                     state.cfmotoSavedSsid?.let {
                         if (service.savedCfmotoPassword().isEmpty()) it + "（无密码）" else it + " · 密码已记住"
                     } ?: "未记住") {
@@ -757,7 +825,7 @@ class MainActivity : ComponentActivity() {
                             if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
                             else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
                         )
-                        service.record("允许附近 Wi-Fi 设备权限后，再点一次「自动连接车机 Wi-Fi」")
+                        service.record("允许附近 Wi-Fi 设备权限后，再点一次「手动连接车机 Wi-Fi」")
                     }
                 }
                 Rule()
@@ -866,7 +934,7 @@ class MainActivity : ComponentActivity() {
         if (editWifi) {
             AlertDialog(
                 onDismissRequest = { editWifi = false },
-                title = { Text("自动连接车机 Wi-Fi") },
+                title = { Text("手动连接车机 Wi-Fi") },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(

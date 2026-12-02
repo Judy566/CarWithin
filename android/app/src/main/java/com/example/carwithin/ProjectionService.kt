@@ -130,7 +130,7 @@ class ProjectionService : Service() {
             ?: InstrumentModel.CFMOTO_FIVE
         if (savedName != savedModel.name) settings.edit().putString("model", savedModel.name).apply()
         mutableState.update {
-            it.copy(fps = settings.getInt("fps", 20).takeIf { fps -> fps in listOf(20, 25, 30) } ?: 20,
+            it.copy(fps = settings.getInt("fps", 0).takeIf { fps -> fps in listOf(0, 20, 25, 30) } ?: 0,
                 bitrateLevel = settings.getInt("bitrate_level", 0),
                 model = savedModel)
         }
@@ -243,7 +243,9 @@ class ProjectionService : Service() {
         val saved = settings.getString("cfmoto_ssid", null)
         val bridged = state.value.cfmotoBridged
         // 新款热点是 CFMOTO-xxxxxx；老款是 DIRECT-go-CFMOTO-xxxxxx，两种都认。
-        val named = (ssid != null && CfmotoQr.isCfmotoSsid(ssid)) || bridged
+        // “其它 PXC 车型”的热点名不一定是春风前缀，此时只要求连上热点即可，不乱拦。
+        val named = (ssid != null && CfmotoQr.isCfmotoSsid(ssid)) || bridged ||
+            (state.value.model.autoProfile && address != null)
         // 读不到 SSID（权限/定位关闭）时不阻断投屏，能读到且不是 CFMOTO 才拒绝。
         val ready = address != null && CfmotoProtocol.validIpv4(target) &&
             (ssid == null || named || ssid.equals(saved, ignoreCase = true))
@@ -313,17 +315,31 @@ class ProjectionService : Service() {
 
     /** 低码率模式只压码率，帧率不动（仪表按帧率逐帧拉取，欠帧会被判超时）。 */
     private fun effectiveProfile(model: InstrumentModel): StreamProfile {
-        val base = model.profile
+        val base = if (model.autoProfile) {
+            val w = savedCanvasWidth()
+            val h = savedCanvasHeight()
+            if (w in 16..3840 && h in 16..2160) StreamProfile.pxcManual(w, h) else model.profile
+        } else model.profile
         val level = state.value.bitrateLevel.coerceIn(0, 3)
-        if (level == 0 || !model.cfmoto) return base
-        val bitrate = when (level) {
-            1 -> if (base.width() <= 800) 1_500_000 else 3_000_000
-            2 -> if (base.width() <= 800) 1_000_000 else 2_000_000
-            else -> if (base.width() <= 800) 600_000 else 1_200_000
+        // 帧率设置 0 表示跟随仪表；非 0 作为上限，会被会话里的自动帧率再压一次。
+        val fps = state.value.fps.takeIf { it in 15..30 } ?: base.fps()
+        val bitrate = when {
+            level == 0 -> base.bitrate()
+            base.width() <= 800 -> when (level) {
+                1 -> 1_500_000
+                2 -> 1_000_000
+                else -> 600_000
+            }
+            else -> when (level) {
+                1 -> 3_000_000
+                2 -> 2_000_000
+                else -> 1_200_000
+            }
         }
+        if (fps == base.fps() && bitrate == base.bitrate()) return base
         // 档位只降码率，帧率保持原值：仪表逐帧拉取时帧率不够会被判超时。
-        return StreamProfile(base.width(), base.height(), base.fps(), bitrate, base.rotation(),
-            base.scale(), base.codec(), base.jpegQuality(), base.transport())
+        return StreamProfile(base.width(), base.height(), fps, bitrate, base.rotation(),
+            base.scale(), base.codec(), base.jpegQuality(), base.transport(), base.manualSize())
     }
 
     internal fun savedCfmotoSsid(): String = settings.getString("cfmoto_ssid", null).orEmpty()
@@ -478,9 +494,31 @@ class ProjectionService : Service() {
     }
 
     internal fun selectFps(fps: Int) {
-        if (source != null || output != null || fps !in listOf(20, 25, 30)) return
+        if (source != null || output != null || fps !in listOf(0, 20, 25, 30)) return
         mutableState.update { it.copy(fps = fps) }
         settings.edit().putInt("fps", fps).apply()
+        record(if (fps == 0) "画面帧率：跟随仪表" else "画面帧率：" + fps + " FPS（仅作上限）")
+    }
+
+    /** 手动画布尺寸：0 表示不设置，按「其它 PXC」自动档推导。 */
+    internal fun savedCanvasWidth(): Int = settings.getInt("cfmoto_canvas_w", 0)
+
+    internal fun savedCanvasHeight(): Int = settings.getInt("cfmoto_canvas_h", 0)
+
+    internal fun setCanvasSize(width: Int, height: Int) {
+        if (source != null || output != null) return
+        if (width !in 16..3840 || height !in 16..2160) {
+            record("画布尺寸无效：" + width + "×" + height)
+            return
+        }
+        settings.edit().putInt("cfmoto_canvas_w", width).putInt("cfmoto_canvas_h", height).apply()
+        record("分辨率：" + width + "×" + height + "（向仪表请求）")
+    }
+
+    internal fun clearCanvasSize() {
+        if (source != null || output != null) return
+        settings.edit().remove("cfmoto_canvas_w").remove("cfmoto_canvas_h").apply()
+        record("分辨率：跟随仪表自动")
     }
 
     internal fun startCarLife(withInstrument: Boolean = false, canReconnect: Boolean = false) {
@@ -940,20 +978,43 @@ class ProjectionService : Service() {
     private inner class CarLifeSession(fps: Int, private val mode: Int) : CarLifeLink.Callback, H264Decoder.Listener {
         private val model = state.value.model
 
+        /** 设置里的 0 表示跟随仪表；CarLife 请求必须给具体值，否则仪表回 @0 直接判无效参数。 */
+        private val requestFps: Int = fps.takeIf { it in 15..30 }
+            ?: model.profile.fps().takeIf { it in 15..30 }
+            ?: 20
+
+        /** 「其它 PXC」档允许手动画布；春风两档仍走预设，避免比例被改乱。 */
+        private val manualCanvas: Pair<Int, Int>? = run {
+            if (!model.autoProfile) return@run null
+            val w = savedCanvasWidth()
+            val h = savedCanvasHeight()
+            if (w in 16..3840 && h in 16..2160) w to h else null
+        }
+
         /**
          * 春风仪表比例接近 2:1，直接向 CarLife 请求仪表编码尺寸。
          * OPPO Car+ 对非 16 对齐的高度会自行放大到 16:9（1024×576），所以那一档按 16 对齐；
          * CarWith / CarLife+ 的明文档尊重真实高度（1024×515 这类），按原尺寸请求才不会多一层缩放。
          */
-        val link = if (model.cfmoto) {
-            val height = if (mode == CarLifeLink.MODE_PLAIN) {
-                model.profile.height()
-            } else {
-                (model.profile.height() / 16) * 16
-            }
-            CarLifeLink(this, model.profile.width(), height, fps, mode, loopbackGate)
+        private val requestWidth: Int = manualCanvas?.first ?: model.profile.width()
+        private val requestHeight: Int = manualCanvas?.second ?: if (mode == CarLifeLink.MODE_PLAIN) {
+            model.profile.height()
         } else {
-            CarLifeLink(this, InstrumentOutput.WIDTH, InstrumentOutput.HEIGHT, fps, mode, loopbackGate)
+            (model.profile.height() / 16) * 16
+        }
+        val link = if (model.cfmoto) {
+            CarLifeLink(this, requestWidth, requestHeight, requestFps, mode, loopbackGate)
+        } else {
+            CarLifeLink(this, InstrumentOutput.WIDTH, InstrumentOutput.HEIGHT, requestFps, mode, loopbackGate)
+        }
+
+        init {
+            if (model.cfmoto) {
+                record(
+                    "请求尺寸 " + requestWidth + "×" + requestHeight + "@" + requestFps +
+                        (if (manualCanvas != null) "（手动画布）" else if (fps == 0) "（帧率跟随仪表）" else ""),
+                )
+            }
         }
         private val surfaceDecoder = SurfaceAvcDecoder(main)
         private var instrumentDecoder: H264Decoder? = null

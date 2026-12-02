@@ -14,15 +14,19 @@ internal enum class InstrumentModel(val title: String, val profile: StreamProfil
     ZEEHO("极核 6.2 寸", StreamProfile.zeeho62()),
     NINEBOT_JPEG("九号 4.3 寸（实验）", StreamProfile.jpeg43()),
     CFMOTO_FIVE("春风 5 寸", StreamProfile.cfmoto5()),
-    CFMOTO_SIX("春风 6.2 寸", StreamProfile.cfmoto62());
+    CFMOTO_SIX("春风 6.2 寸", StreamProfile.cfmoto62()),
+    OTHER_PXC("其它 PXC 车型（自动）", StreamProfile.pxcAuto());
 
-    val cfmoto get() = this == CFMOTO_FIVE || this == CFMOTO_SIX
+    val cfmoto get() = this == CFMOTO_FIVE || this == CFMOTO_SIX || this == OTHER_PXC
+
+    /** 是否跟随仪表自动定尺寸/帧率/码率（只有“其它 PXC”开启）。 */
+    val autoProfile get() = this == OTHER_PXC
 
     fun matches(name: String?) = when (this) {
         NINEBOT_SEVEN -> name?.matches(Regex("DIRECT-[A-Za-z0-9]{8}")) == true
         TAILING -> DeviceCatalog.tailingCandidate(name)
         ZEEHO -> DeviceCatalog.zeehoCandidate(name)
-        CFMOTO_FIVE, CFMOTO_SIX -> false
+        CFMOTO_FIVE, CFMOTO_SIX, OTHER_PXC -> false
         else -> DeviceCatalog.ninebotCandidate(name)
     }
 }
@@ -38,6 +42,7 @@ internal class VideoPreview {
     private var serial = 0L
     private var placeholderLogged = false
     private var restoreLogged = false
+    private var placementLogged = false
     /** 由 InstrumentOutput 装上的日志回调：预览为空/恢复画面时各打一行。 */
     internal var logger: ((String) -> Unit)? = null
 
@@ -101,7 +106,19 @@ internal class VideoPreview {
                 return@synchronized true
             }
             if (drawn != serial) {
-                val bounds = profile.rect(picture.width, picture.height)
+                // 目标尺寸取真实编码画布（canvas），不是 profile 预设：仪表报 1024×600 时，
+                // 用预设 800×386 算区域会把画面缩在左上角。
+                val bounds = profile.rect(picture.width, picture.height, canvas.width, canvas.height)
+                if (!placementLogged) {
+                    placementLogged = true
+                    logger?.invoke(
+                        "放置区域 目标=" + canvas.width + "×" + canvas.height +
+                            " · 源=" + picture.width + "×" + picture.height +
+                            " · 缩放=" + profile.scale().name +
+                            " · 区域=" + bounds[0].toInt() + "," + bounds[1].toInt() +
+                            "→" + bounds[2].toInt() + "," + bounds[3].toInt(),
+                    )
+                }
                 area.set(bounds[0], bounds[1], bounds[2], bounds[3])
                 canvas.drawColor(Color.BLACK)
                 canvas.drawBitmap(picture, null, area, this@VideoPreview.paint)

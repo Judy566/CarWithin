@@ -451,34 +451,49 @@ final class CfmotoConnection implements AutoCloseable {
                 listener.log(instrument + " 媒体配置 command=16，长度=" + body.length + "，原始字节=" + hex(body, 64));
                 CfmotoProtocol.Capture capture = CfmotoProtocol.parseCapture(body);
                 {
+                    // 「其它 PXC」手动画布：编码尺寸也按用户填的来，并把同一个尺寸回给仪表，
+                    // 否则只改 CarLife 源分辨率，画面仍按仪表报的尺寸放，屏上会留黑边。
+                    boolean autoProfile = profile.fps() == 0 && profile.bitrate() == 0;
+                    boolean manual = autoProfile && profile.manualSize();
                     if (configured.getCount() != 0) {
-                        width = capture.width();
-                        height = capture.height();
-                        // 面板按仪表自报的采集尺寸分档：800 宽是 5 寸；
-                        // 宽 ≥1000 且高 ≤484 是 1024×480 的 6 寸窄屏，只能 25 帧 / 2.5 Mbps；
-                        // 其余（1024×515/516）按 6.2 寸预设。
-                        int requested = Math.max(1, capture.fps());
-                        if (width <= 800) {
-                            fps = requested;
-                            bitrate = 2_500_000 * requested / 25;
-                        } else if (width >= 1000 && height <= 484) {
-                            fps = Math.min(requested, 25);
-                            bitrate = 2_500_000;
+                        if (manual) {
+                            width = profile.width();
+                            height = profile.height();
+                            listener.log(instrument + " 手动画布生效：仪表报 " + capture.width() + "×"
+                                    + capture.height() + " → 编码 " + width + "×" + height);
                         } else {
-                            fps = requested;
-                            bitrate = profile.bitrate();
+                            width = capture.width();
+                            height = capture.height();
                         }
+                        // 先按当前编码尺寸算“自动值”：800 宽是 5 寸；宽 ≥1000 且高 ≤484 是
+                        // 1024×480 的 6 寸窄屏，只给 25 帧；其余按面积×帧率估码率（0.30 bit/像素）。
+                        int requested = Math.max(1, capture.fps());
+                        int autoFps = width >= 1000 && height <= 484 ? Math.min(requested, 25) : requested;
+                        autoFps = Math.max(15, Math.min(30, autoFps));
+                        long autoBitrate = (long) (width * (long) height * autoFps * 0.30);
+                        autoBitrate = Math.max(1_500_000L, Math.min(8_000_000L, autoBitrate));
+                        // 预设里留 0 表示“跟仪表”；给了值就用它，但帧率只允许往下压，避免拉帧跟不上编码。
+                        fps = profile.fps() > 0 ? Math.min(profile.fps(), autoFps) : autoFps;
+                        fps = Math.max(15, Math.min(30, fps));
+                        bitrate = profile.bitrate() > 0 ? profile.bitrate() : (int) autoBitrate;
+                        listener.log(instrument + " 尺寸取仪表 自动帧率=" + autoFps + " 自动码率=" + autoBitrate
+                                + " → 编码 " + fps + "fps / " + bitrate / 1000 + "kbps"
+                                + (manual ? "（手动画布）" : autoProfile ? "（其它 PXC 自动档）" : ""));
                     } else if (width != capture.width() || height != capture.height()) {
                         throw new IOException("仪表会话内媒体尺寸发生变化，请重新连接");
                     }
                 }
                 auxiliary(socket, port, CfmotoProtocol.MEDIA_CONFIG_CAPTURE + 1, request.token(),
-                        CfmotoProtocol.captureReply(capture));
+                        CfmotoProtocol.captureReply(width == capture.width() && height == capture.height()
+                                ? capture
+                                : new CfmotoProtocol.Capture(width, height, capture.fps(), capture.encoder(),
+                                capture.extension(), capture.requestedWidth(), capture.requestedHeight(),
+                                capture.reportedFps())));
                 configured.countDown();
                 listener.log(instrument + " 仪表要求 " + capture.requestedWidth() + "×" + capture.requestedHeight()
                         + "，原始帧率=" + (capture.reportedFps() > 0 ? capture.reportedFps() : "缺省")
                         + "，帧率参考=" + capture.fps() + "，回应编码字段=" + capture.encoder()
-                        + " → 回 17（" + capture.width() + "×" + capture.height() + "）");
+                        + " → 回 17（" + width + "×" + height + "）");
                 break;
             }
             case CfmotoProtocol.MEDIA_GET_VERSION:
