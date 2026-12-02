@@ -1,8 +1,8 @@
 {
-  "versionCode": 66,
-  "versionName": "1.0.65",
-  "apk": "https://github.com/Judy566/CarWithin/releases/download/v1.0.65/CarWithin-1.0.65-release.apk",
-  "sha256": "7854e60bd45f995f87ae7b359817497093f71d068283b63ff6925d63bfde129b",
-  "notes": "扫码页新增取景框与 1×/2× 倍率按钮、默认压一档曝光；诊断页移除「仅连接 CarLife」；输出菜单只保留春风 5 寸/6.2 寸",
+  "versionCode": 67,
+  "versionName": "1.0.66",
+  "apk": "https://github.com/Judy566/CarWithin/releases/download/v1.0.66/CarWithin-1.0.66-release.apk",
+  "sha256": "ac89cca84c082307a411fb756ebd651de53980170c8cc8ad3645b5c060612d1c",
+  "notes": "新增「其它 PXC 车型（自动）」档：编码尺寸跟随仪表上报，帧率与码率复用现有设置；修复编码画布按预设尺寸放置导致画面缩在左上角；设置页可为自动档手填分辨率，热点入口改为「手动连接车机 Wi-Fi」",
   "force": false
 }
