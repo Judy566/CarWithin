@@ -1,8 +1,8 @@
 {
-  "versionCode": 58,
-  "versionName": "1.0.57",
-  "apk": "https://github.com/Judy566/CarWithin/releases/download/v1.0.57/CarWithin-1.0.57-release.apk",
-  "sha256": "2175f175ebe21e9c9a9f129c3a80c0e1b0a6e2cf2a61fa6c3d3d65eef036c3cd",
-  "notes": "更新渠道改为镜像优先并复用命中的渠道；仓库移除上游 iOS 工程，只保留 Android",
+  "versionCode": 65,
+  "versionName": "1.0.64",
+  "apk": "https://github.com/Judy566/CarWithin/releases/download/v1.0.64/CarWithin-1.0.64-release.apk",
+  "sha256": "ea21e4c4f884c23cdd44fb39eb97a8345c17734672356abe7e42eeb863947629",
+  "notes": "修复春风仪表投屏只能维持几秒：开流保留上一帧、预览为空用占位帧应答、持续补关键帧，并修正开流误清拉帧请求；控制通道每条连接各自心跳，通知与时间命令固定回包",
   "force": false
 }
