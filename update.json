@@ -1,0 +1,8 @@
+{
+  "versionCode": 57,
+  "versionName": "1.0.56",
+  "apk": "https://github.com/Judy566/CarWithin/releases/download/v1.0.56/CarWithin-1.0.56-release.apk",
+  "sha256": "10d907538e78088c490fb5edb1ad2ae2fc379eb020b73e710c227d495ca7bf09",
+  "notes": "应用内更新、诊断日志落盘、春风送帧按逐帧拉取、1024×480 面板分档",
+  "force": false
+}
