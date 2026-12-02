@@ -83,8 +83,10 @@ class ProjectionService : Service() {
     private var foreground = false
     private var autoOutput = false
     private var cfmotoRetry = 0
+    private var cfmotoRetrySince = 0L
     private var manualStop = false
     private var pendingRetry = false
+    private var previewWaitToken = 0
     private var pendingModes: java.util.ArrayDeque<Int>? = null
     private var attemptInstrument = false
     private var attemptReconnect = false
@@ -779,15 +781,41 @@ class ProjectionService : Service() {
                     }
                 }
             },
+            allowPlaceholder = model.cfmoto,
         )
         output = session
         if (!testPattern) source?.enableInstrument(true)
+        if (!testPattern) source?.let { awaitPreview(it) }
         mutableState.update { it.copy(
             outputRunning = true,
             testPattern = testPattern,
             output = if (testPattern) "正在发送动态测试图" else "等待 CarLife 画面",
         ) }
         sender.execute { session.run() }
+    }
+
+    /**
+     * C 版：仪表开流后约 100~500ms 就会来第一个 114，等不到画面就在 7.2 秒后清会话。
+     * 这里在会话刚起、预览还没画面时，每 300ms 补一次关键帧请求，最多 20 次（约 6 秒）。
+     */
+    private fun awaitPreview(session: CarLifeSession) {
+        previewWaitToken++
+        val token = previewWaitToken
+        fun step(tries: Int) {
+            if (token != previewWaitToken || output == null || source !== session) return
+            if (preview.hasFrame()) {
+                if (tries > 0) record("预览已归位：补请求关键帧 " + tries + " 次后拿到画面")
+                return
+            }
+            if (tries >= 20) {
+                record("连续 20 次请求关键帧仍无画面，改用占位帧维持会话")
+                return
+            }
+            if (tries == 0 || tries % 5 == 0) record("预览仍为空，正在补请求关键帧（第 " + (tries + 1) + " 次）")
+            receiver.execute { session.requestFrame() }
+            main.postDelayed({ step(tries + 1) }, 300L)
+        }
+        step(0)
     }
 
     internal fun pauseOutput() {
@@ -797,9 +825,12 @@ class ProjectionService : Service() {
         stopOutput()
     }
 
-    /** 春风会话失败后自动重连，退避节奏对齐 iOS 的 1.5 / 3 / 5 秒。 */
+    /** 春风会话失败后自动重连：退避对齐 iOS 的 1.5 / 3 / 5 秒，并像 iOS 一样最长追 3 分钟。 */
     private fun retryCfmoto(testPattern: Boolean, failed: String?) {
-        if (!state.value.model.cfmoto || manualStop || cfmotoRetry >= 3) return
+        if (!state.value.model.cfmoto || manualStop) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (cfmotoRetry == 0) cfmotoRetrySince = now
+        if (now - cfmotoRetrySince > 180_000L) return
         if (!testPattern && source == null) return
         cfmotoRetry++
         pendingRetry = true
@@ -815,6 +846,7 @@ class ProjectionService : Service() {
     private fun stopOutput(message: String = "投屏已停止") {
         val session = output ?: return
         output = null
+        previewWaitToken++
         session.stop()
         source?.enableInstrument(false)
         mutableState.update { it.copy(outputRunning = false, testPattern = false, output = message) }
@@ -1000,7 +1032,9 @@ class ProjectionService : Service() {
             instrumentDecoder?.release()
             instrumentDecoder = if (enabled) H264Decoder(this) else null
             instrumentWaitingForKey = enabled
-            preview.clear()
+            // 保留上一张画面：仪表开流后 ~100ms 就会来第一个 114，手里必须立刻有帧可交（C 版）。
+            preview.clear(retain = true)
+            record("预览状态：" + preview.describe() + (if (preview.hasFrame()) "（沿用上一帧）" else "（为空，等关键帧）"))
             if (enabled) receiver.execute { requestFrame() }
         }
 

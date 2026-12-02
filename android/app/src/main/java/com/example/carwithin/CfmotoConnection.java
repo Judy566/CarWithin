@@ -4,6 +4,7 @@ import android.net.Network;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Build;
+import android.os.SystemClock;
 import android.util.Base64;
 
 import org.json.JSONObject;
@@ -32,6 +33,7 @@ import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -62,6 +64,8 @@ final class CfmotoConnection implements AutoCloseable {
     /** 仪表 114 逐帧拉取请求：容量 1，多余的请求合并，真正的消费发生在 sendAvc 写帧之前。 */
     private final BlockingQueue<Integer> frameRequests = new ArrayBlockingQueue<>(1);
     private volatile int videoEpoch;
+    /** 最近一次 114 拉取请求的时间：开流只丢“上一轮遗留”的旧请求，不丢刚到的这一个。 */
+    private final java.util.concurrent.atomic.AtomicLong pullAt = new java.util.concurrent.atomic.AtomicLong();
     private volatile Socket video;
     private volatile boolean closed;
     private volatile IOException failure;
@@ -73,11 +77,18 @@ final class CfmotoConnection implements AutoCloseable {
     private volatile int bitrate;
     private int framesSent;
     private volatile String instrument = "春风";
-    /** 诊断开关（默认关闭）：通知类控制命令是否回空包、时间查询是否回包。 */
-    private final boolean replyNotify;
-    private final boolean replyTime;
-    /** 控制通道是否已开始每 2 秒主动心跳（每次重连允许重新开始一次）。 */
-    private volatile boolean heartbeatStarted;
+    /** 通知类控制命令与时间同步/查询一律回包（对齐参考实现，不再做成诊断开关）。 */
+    private static final boolean replyNotify = true;
+    private static final boolean replyTime = true;
+    /** 每条控制连接各自的心跳状态，不再用全局布尔（第二条连接曾因此永不启动心跳）。 */
+    /** 诊断用：会话起点、控制/媒体连接序号、心跳收发计数、拉帧来源、上次写帧时刻。 */
+    private final long sessionStartAt = SystemClock.elapsedRealtime();
+    private final AtomicInteger controlConnections = new AtomicInteger();
+    private final AtomicInteger heartbeatIn = new AtomicInteger();
+    private final AtomicInteger heartbeatOut = new AtomicInteger();
+    private final AtomicInteger pullsFromVideo = new AtomicInteger();
+    private final AtomicInteger pullsFromMedia = new AtomicInteger();
+    private volatile long lastFrameAt;
     /** 车机热点对应的 Network；出站探测/回连的 socket 显式绑到它，进程默认网络仍可留给移动数据。 */
     private static volatile Network bindNetwork;
 
@@ -94,9 +105,6 @@ final class CfmotoConnection implements AutoCloseable {
         this.height = profile.height();
         this.fps = profile.fps();
         this.bitrate = profile.bitrate();
-        SharedPreferences diag = context.getSharedPreferences("cfmoto_diag", Context.MODE_PRIVATE);
-        this.replyNotify = diag.getBoolean("reply_notify", false);
-        this.replyTime = diag.getBoolean("reply_time", false);
     }
 
     int width() { return width; }
@@ -246,16 +254,21 @@ final class CfmotoConnection implements AutoCloseable {
     }
 
     private void handle(Socket socket, int port) {
+        int index = port == CfmotoProtocol.PORT_CONTROL ? controlConnections.incrementAndGet() : 0;
         try {
             if (port == CfmotoProtocol.PORT_CONTROL) {
+                listener.log(instrument + " ★ 控制连接#" + index + " 接入 " + clock());
+                boolean pulsing = false;
                 while (!closed) {
                     CfmotoProtocol.Control request = CfmotoProtocol.readControl(socket.getInputStream());
+                    listener.log(instrument + " 控制连接#" + index + " ← 0x" + String.format("%08x", request.command())
+                            + "（" + request.payload().length + " 字节）" + clock());
                     control(socket, request);
                     if ((request.command() == CfmotoProtocol.CMD_CHANNEL_CONTROL
-                            || request.command() == CfmotoProtocol.CMD_CHANNEL_DATA) && !heartbeatStarted) {
-                        // 控制通道选好之后才由手机侧驱动心跳，和 MotoPlay 客户端一致。
-                        heartbeatStarted = true;
-                        startHeartbeat(socket);
+                            || request.command() == CfmotoProtocol.CMD_CHANNEL_DATA) && !pulsing) {
+                        // 每条控制连接各自起心跳：仪表为每条连接单独计 9 秒反向读超时。
+                        pulsing = true;
+                        startHeartbeat(socket, index);
                     }
                 }
             } else {
@@ -264,14 +277,17 @@ final class CfmotoConnection implements AutoCloseable {
             }
         } catch (Exception e) {
             // 控制/媒体通道断开只是这一条连接结束，仪表会自己重连；只有视频通道断了才算会话失败。
+            String text = e.getClass().getSimpleName() + (e.getMessage() == null ? "" : ": " + e.getMessage());
             if (port == CfmotoProtocol.PORT_VIDEO) {
                 fail(e);
             } else {
-                listener.log(instrument + " TCP" + port + " 连接结束：" + e.getClass().getSimpleName()
-                        + (e.getMessage() == null ? "" : ": " + e.getMessage()));
+                listener.log(instrument + " TCP" + port + " 连接结束：" + text + clock()
+                        + "（本轮收到心跳 " + heartbeatIn.get() + " 次 / 主动发出 " + heartbeatOut.get() + " 次）");
             }
         }
     }
+
+    private String clock() { return " [" + (SystemClock.elapsedRealtime() - sessionStartAt) + "ms]"; }
 
     private void control(Socket socket, CfmotoProtocol.Control request) throws Exception {
         int command = request.command();
@@ -279,7 +295,12 @@ final class CfmotoConnection implements AutoCloseable {
         switch (command) {
             case CfmotoProtocol.CMD_CHANNEL_CONTROL:
             case CfmotoProtocol.CMD_CHANNEL_DATA:
+                listener.log(instrument + " ★ 选通 0x" + String.format("%08x", command)
+                        + " → 回 0x" + String.format("%08x", command + 1) + clock());
+                reply(socket, command, request.identifier(), new byte[0]);
+                break;
             case CfmotoProtocol.CMD_HEARTBEAT:
+                heartbeatIn.incrementAndGet();
                 reply(socket, command, request.identifier(), new byte[0]);
                 break;
             case CfmotoProtocol.CMD_QUERY_SPEED:
@@ -307,10 +328,11 @@ final class CfmotoConnection implements AutoCloseable {
                     }
                     break;
                 }
-                if (command == CfmotoProtocol.CMD_QUERY_TIME) {
+                if (command == CfmotoProtocol.CMD_TIME_SYNC || command == CfmotoProtocol.CMD_QUERY_TIME) {
                     if (replyTime) {
                         String now = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(new Date()) + "000000";
-                        listener.log(instrument + " 仪表查询时间 → 回 " + now);
+                        listener.log(instrument + " 仪表时间同步/查询 0x" + String.format("%08x", command)
+                                + " → 回 " + now + clock());
                         reply(socket, command, request.identifier(), now.getBytes(StandardCharsets.US_ASCII));
                     } else {
                         listener.log(instrument + " 仪表查询时间（默认不回包）");
@@ -325,14 +347,15 @@ final class CfmotoConnection implements AutoCloseable {
     }
 
     /** 控制通道每 2 秒主动发一条 0x70000000 心跳，持续到会话结束或连接断开。 */
-    private void startHeartbeat(Socket socket) {
-        listener.log(instrument + " 控制通道已选通，开始每 2 秒主动心跳");
+    private void startHeartbeat(Socket socket, int index) {
+        listener.log(instrument + " 控制连接#" + index + " 开始每 2 秒主动心跳" + clock());
         threads.execute(() -> {
             try {
                 while (!closed && !socket.isClosed()) {
                     Thread.sleep(2000);
                     if (closed || socket.isClosed()) return;
                     write(socket, CfmotoProtocol.control(CfmotoProtocol.CMD_HEARTBEAT, 0, new byte[0]));
+                    heartbeatOut.incrementAndGet();
                 }
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
@@ -364,14 +387,22 @@ final class CfmotoConnection implements AutoCloseable {
                 .put("pubkey", Base64.encodeToString(keys.getPublic().getEncoded(), Base64.NO_WRAP))
                 .put("encryptedHUID", Base64.encodeToString(sign(huid), Base64.NO_WRAP))
                 .put("bluetoothName", "CarWithin")
-                .put("supportH264IFrame", 1)
+                // 上游 iOS 原版就是布尔型；仪表按强类型 schema 解析，数字可能让整包反序列化失败。
+                .put("supportH264IFrame", true)
                 .put("supportFunction", 0)
+                .put("supportSyncCorrectTime", false)
                 // 仪表把它 ×1000 当作反向通道读超时；不填会退回 9 秒，导致会话十来秒就被判死。
                 .put("socketTimeoutPeriodWifi", 15)
                 .put("appVersionFingerPrint", "carwithin");
-        reply(socket, request.command(), request.identifier(),
-                reply.toString().getBytes(StandardCharsets.UTF_8));
+        String outbound = reply.toString();
+        reply(socket, request.command(), request.identifier(), outbound.getBytes(StandardCharsets.UTF_8));
         identified.countDown();
+        listener.log(instrument + " 本机身份回包全文：支持H264=" + reply.opt("supportH264IFrame")
+                + " 时间同步=" + reply.opt("supportSyncCorrectTime")
+                + " 反向超时=" + reply.opt("socketTimeoutPeriodWifi")
+                + " HUID签名长度=" + Base64.decode(reply.getString("encryptedHUID"), Base64.NO_WRAP).length
+                + "字节" + clock());
+        listener.log(instrument + " 本机身份回包 JSON：" + outbound);
         listener.log(instrument + " 仪表型号=" + name + " HUID=" + huid
                 + " channel=" + info.optString("channel", "-")
                 + " flavor=" + info.optString("flavor", "-") + "，已回应本机 RSA 身份");
@@ -464,15 +495,25 @@ final class CfmotoConnection implements AutoCloseable {
             case CfmotoProtocol.MEDIA_DATA_START:
                 if (configured.getCount() != 0) throw new IOException("仪表在媒体配置前请求开流");
                 videoEpoch++;
-                // 新一轮开流：丢掉上一轮遗留的拉帧请求，避免拿旧请求抢先送帧。
-                frameRequests.clear();
+                // 新一轮开流：只丢上一轮遗留的旧拉帧请求。仪表常在“114 → 113”之间只隔十几毫秒，
+                // 无条件清空会把刚到的那个 114 一起吃掉，仪表等不到帧就在 7 秒后关会话。
+                long since = android.os.SystemClock.elapsedRealtime() - pullAt.get();
+                if (since > 1000L) {
+                    frameRequests.clear();
+                    listener.log(instrument + " 开流：丢弃上一轮遗留的拉帧请求");
+                }
                 auxiliary(socket, port, CfmotoProtocol.MEDIA_DATA_START + 1, request.token(), new byte[0]);
                 mediaStarted.countDown();
                 listener.log(instrument + " 仪表要求开流，已回 113（等待仪表逐帧拉画面）");
                 break;
-            case CfmotoProtocol.MEDIA_DATA_NEXT:
+            case CfmotoProtocol.MEDIA_DATA_NEXT: {
+                int from = port == CfmotoProtocol.PORT_VIDEO ? pullsFromVideo.incrementAndGet() : pullsFromMedia.incrementAndGet();
+                if (from <= 2 || from % 100 == 0)
+                    listener.log(instrument + " 114 拉帧来源 TCP" + port + "（该端口累计 " + from + " 次）" + clock());
+                pullAt.set(android.os.SystemClock.elapsedRealtime());
                 frameRequests.offer(1);
                 break;
+            }
             default:
                 listener.log(instrument + " 媒体通道 TCP" + port + " 未命名命令 " + request.command()
                         + "（" + request.payload().length + " 字节）");
@@ -503,7 +544,11 @@ final class CfmotoConnection implements AutoCloseable {
             throw new IOException(instrument + " 等待逐帧请求被中断");
         }
         check();
+        long now = SystemClock.elapsedRealtime();
+        if (lastFrameAt > 0 && now - lastFrameAt > 2000)
+            listener.log(instrument + " 写帧间隔 " + (now - lastFrameAt) + "ms（超过 2 秒，画面曾断供）" + clock());
         write(socket, CfmotoProtocol.frame(annexB));
+        lastFrameAt = now;
         framesSent++;
         if (framesSent <= 5 || framesSent % 60 == 0)
             listener.log(instrument + " 第 " + framesSent + " 帧 " + annexB.length + " 字节 已送");
@@ -517,6 +562,9 @@ final class CfmotoConnection implements AutoCloseable {
 
     private void fail(Exception error) {
         if (closed) return;
+        listener.log(instrument + " 会话结束：存活 " + (SystemClock.elapsedRealtime() - sessionStartAt) + "ms · 累计送出 "
+                + framesSent + " 帧 · 收到心跳 " + heartbeatIn.get() + " 次 / 主动发出 " + heartbeatOut.get()
+                + " 次 · 114 来源 10920=" + pullsFromVideo.get() + " / 10921=" + pullsFromMedia.get());
         failure = error instanceof IOException ? (IOException) error : new IOException(error);
         listener.log(instrument + " 会话失败：" + error.getMessage());
         close();

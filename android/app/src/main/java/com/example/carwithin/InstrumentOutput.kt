@@ -30,8 +30,16 @@ internal enum class InstrumentModel(val title: String, val profile: StreamProfil
 /** The decoder owns its input bitmap. Copy once only for an active instrument output. */
 internal class VideoPreview {
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val placeholderText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textAlign = Paint.Align.CENTER
+    }
     private var bitmap: Bitmap? = null
     private var serial = 0L
+    private var placeholderLogged = false
+    private var restoreLogged = false
+    /** 由 InstrumentOutput 装上的日志回调：预览为空/恢复画面时各打一行。 */
+    internal var logger: ((String) -> Unit)? = null
 
     @Synchronized
     fun update(frame: Bitmap) {
@@ -44,23 +52,54 @@ internal class VideoPreview {
         }
         Canvas(target).drawBitmap(frame, 0f, 0f, paint)
         serial++
+        if (!restoreLogged) {
+            restoreLogged = true
+            logger?.invoke("预览已获得画面 " + target.width + "×" + target.height)
+        }
+    }
+
+    /** retain=true 时只标记换代、不释放位图：新会话可以拿上一张画面应答仪表第一个 114。 */
+    @Synchronized
+    fun clear(retain: Boolean = false) {
+        if (!retain) {
+            bitmap?.recycle()
+            bitmap = null
+        }
+        serial++
+        placeholderLogged = false
+        restoreLogged = false
     }
 
     @Synchronized
-    fun clear() {
-        bitmap?.recycle()
-        bitmap = null
-        serial++
+    fun hasFrame(): Boolean = bitmap != null
+
+    @Synchronized
+    fun describe(): String {
+        val picture = bitmap ?: return "空"
+        return picture.width.toString() + "×" + picture.height
     }
 
-    fun source(profile: StreamProfile): MirrorSession.FrameSource = object : MirrorSession.FrameSource {
+    fun source(profile: StreamProfile, placeholder: Boolean = false): MirrorSession.FrameSource = object : MirrorSession.FrameSource {
         private var drawn = -1L
         private var fresh = false
         private var updates = 0L
         private val area = RectF()
 
         override fun draw(canvas: Canvas, paint: Paint, frame: Int): Boolean = synchronized(this@VideoPreview) {
-            val picture = bitmap ?: return@synchronized false
+            val picture = bitmap
+            if (picture == null) {
+                // 预览为空且允许兜底：画一帧占位画面交出去，先让仪表把这一轮拉取拿到手，会话才不会在 7 秒后被清。
+                if (!placeholder) return@synchronized false
+                canvas.drawColor(Color.BLACK)
+                placeholderText.textSize = canvas.height / 14f
+                canvas.drawText("CarLife 画面连接中…", canvas.width / 2f, canvas.height / 2f, placeholderText)
+                if (!placeholderLogged) {
+                    placeholderLogged = true
+                    logger?.invoke("仪表拉帧时预览为空，已用占位帧应答")
+                }
+                fresh = true
+                return@synchronized true
+            }
             if (drawn != serial) {
                 val bounds = profile.rect(picture.width, picture.height)
                 area.set(bounds[0], bounds[1], bounds[2], bounds[3])
@@ -74,7 +113,7 @@ internal class VideoPreview {
         }
 
         override fun hasFreshFrame(): Boolean = synchronized(this@VideoPreview) {
-            bitmap != null && (drawn != serial || fresh)
+            (bitmap != null && (drawn != serial || fresh)) || (placeholder && bitmap == null)
         }
         override fun freshFrame() = fresh
         override fun freshFrames() = updates
@@ -92,6 +131,7 @@ internal class InstrumentOutput(
     onStatus: (String) -> Unit,
     onLog: (String) -> Unit,
     onFinished: () -> Unit,
+    allowPlaceholder: Boolean = false,
 ) {
     private val listener = object : MirrorSession.Listener {
         override fun log(message: String) {
@@ -105,9 +145,13 @@ internal class InstrumentOutput(
     }
 
     private val session = if (route != null)
-        MirrorSession(context, route, null, false, profile, preview?.source(profile), listener)
+        MirrorSession(context, route, null, false, profile, preview?.source(profile, allowPlaceholder), listener)
     else
-        MirrorSession(context, local, remote, profile, preview?.source(profile), listener)
+        MirrorSession(context, local, remote, profile, preview?.source(profile, allowPlaceholder), listener)
+
+    init {
+        preview?.logger = { message -> onLog(message) }
+    }
 
     fun run() = session.run()
     fun stop() = session.stop()
