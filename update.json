@@ -1,8 +1,8 @@
 {
-  "versionCode": 65,
-  "versionName": "1.0.64",
-  "apk": "https://github.com/Judy566/CarWithin/releases/download/v1.0.64/CarWithin-1.0.64-release.apk",
-  "sha256": "ea21e4c4f884c23cdd44fb39eb97a8345c17734672356abe7e42eeb863947629",
-  "notes": "修复春风仪表投屏只能维持几秒：开流保留上一帧、预览为空用占位帧应答、持续补关键帧，并修正开流误清拉帧请求；控制通道每条连接各自心跳，通知与时间命令固定回包",
+  "versionCode": 66,
+  "versionName": "1.0.65",
+  "apk": "https://github.com/Judy566/CarWithin/releases/download/v1.0.65/CarWithin-1.0.65-release.apk",
+  "sha256": "7854e60bd45f995f87ae7b359817497093f71d068283b63ff6925d63bfde129b",
+  "notes": "扫码页新增取景框与 1×/2× 倍率按钮、默认压一档曝光；诊断页移除「仅连接 CarLife」；输出菜单只保留春风 5 寸/6.2 寸",
   "force": false
 }
