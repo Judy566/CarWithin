@@ -1,0 +1,17 @@
+MotoScreen
+https://github.com/super-band/MotoScreen
+Copyright (C) super-band and contributors
+License: GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)
+
+The following files in app/src/main/java/com/example/carwithin/ were copied from
+that project, with package declarations changed only:
+
+  sender/Sender.kt
+  sender/SenderRouter.kt
+  sender/CarWithSender.kt
+  sender/CarLifeSender.kt
+  sender/CarPlusSender.kt
+  carplus/CarPlusLauncher.kt
+
+SenderPrefs.kt is CarWithin's own adapter that maps the sender preference to
+this project's CarLife protocol profiles.

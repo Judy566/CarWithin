@@ -1,0 +1,490 @@
+package com.example.carwithin;
+
+import android.net.Network;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.os.Build;
+import android.util.Base64;
+
+import org.json.JSONObject;
+
+import java.io.Closeable;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.BindException;
+import java.net.Inet4Address;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyFactory;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.spec.PKCS8EncodedKeySpec;
+import java.security.spec.X509EncodedKeySpec;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+import javax.crypto.Cipher;
+
+/**
+ * 春风 CFMOTO 仪表（MotoPlay / PXC）会话，对应 iOS 的 PxcConnection。
+ *
+ * 拓扑与台铃/极核的 P2P 直连不同：手机先加入仪表热点，自己做服务端
+ * 监听 10920（视频）/10921（媒体）/10922（控制），向仪表 10930 发一次探测帧，
+ * 仪表回 {"status":true} 后反向回连；控制面完成通道选择、身份与 SN 校验，
+ * 媒体面下发采集配置与开流，最后在 10920 上用 114 逐帧拉取裸 H.264。
+ */
+final class CfmotoConnection implements AutoCloseable {
+    private final Context context;
+    private final Inet4Address local;
+    private final Inet4Address remote;
+    private final StreamProfile profile;
+    private final MirrorSession.Listener listener;
+    private final List<Closeable> resources = new CopyOnWriteArrayList<>();
+    private final ExecutorService threads = Executors.newCachedThreadPool();
+    private final CountDownLatch identified = new CountDownLatch(1);
+    private final CountDownLatch configured = new CountDownLatch(1);
+    private final CountDownLatch mediaStarted = new CountDownLatch(1);
+    private final CountDownLatch videoArrived = new CountDownLatch(1);
+    /** 仪表 114 逐帧拉取请求：容量 1，多余的请求合并，真正的消费发生在 sendAvc 写帧之前。 */
+    private final BlockingQueue<Integer> frameRequests = new ArrayBlockingQueue<>(1);
+    private volatile int videoEpoch;
+    private volatile Socket video;
+    private volatile boolean closed;
+    private volatile IOException failure;
+    private KeyPair keys;
+    private String phoneId;
+    private volatile int width;
+    private volatile int height;
+    private volatile int fps;
+    private volatile int bitrate;
+    private int framesSent;
+    private volatile String instrument = "春风";
+    /** 车机热点对应的 Network；出站探测/回连的 socket 显式绑到它，进程默认网络仍可留给移动数据。 */
+    private static volatile Network bindNetwork;
+
+    static void setBindNetwork(Network network) { bindNetwork = network; }
+
+    CfmotoConnection(Context context, Inet4Address local, Inet4Address remote, StreamProfile profile,
+                     MirrorSession.Listener listener) {
+        this.context = context;
+        this.local = local;
+        this.remote = remote;
+        this.profile = profile;
+        this.listener = listener;
+        this.width = profile.width();
+        this.height = profile.height();
+        this.fps = profile.fps();
+        this.bitrate = profile.bitrate();
+    }
+
+    int width() { return width; }
+    int height() { return height; }
+    int fps() { return fps; }
+    int bitrate() { return bitrate; }
+
+    void start() throws Exception {
+        loadIdentity();
+        for (int port : new int[]{CfmotoProtocol.PORT_CONTROL, CfmotoProtocol.PORT_MEDIA, CfmotoProtocol.PORT_VIDEO}) {
+            ServerSocket server = track(new ServerSocket());
+            server.setReuseAddress(true);
+            try {
+                server.bind(new InetSocketAddress(local, port));
+            } catch (BindException e) {
+                throw new IOException(instrument + " TCP " + port + " 被占用，请退出官方投屏 App 后重试", e);
+            }
+            threads.execute(() -> accept(server, port));
+        }
+        listener.log(instrument + " TCP 已监听 " + local.getHostAddress()
+                + ":10922/10921/10920，正在探测 " + remote.getHostAddress() + ":10930");
+        listener.stats(instrument + " Wi-Fi 已连接 · 正在探测仪表");
+        probe();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        while (!closed && failure == null
+                && (identified.getCount() != 0 || configured.getCount() != 0
+                || mediaStarted.getCount() != 0 || videoArrived.getCount() != 0)) {
+            if (System.nanoTime() >= deadline)
+                throw new SocketTimeoutException(instrument + " 未完成媒体协商，请确认仪表停在「手机互联」页面并退出官方投屏");
+            Thread.sleep(50);
+        }
+        check();
+        listener.log(instrument + " 媒体协商完成，" + width + "×" + height + "@" + fps + "，等待仪表逐帧请求");
+        listener.stats(instrument + " 已连接 · " + width + "×" + height + " · 等待逐帧拉流");
+    }
+
+    private <T extends Closeable> T track(T resource) throws IOException {
+        resources.add(resource);
+        if (closed) {
+            resource.close();
+            throw new IOException(instrument + " 会话已停止");
+        }
+        return resource;
+    }
+
+    private void loadIdentity() throws Exception {
+        synchronized (CfmotoConnection.class) {
+            SharedPreferences prefs = context.getSharedPreferences("tailing_identity", Context.MODE_PRIVATE);
+            String pub = prefs.getString("public", null), priv = prefs.getString("private", null);
+            if (pub != null && priv != null) {
+                KeyFactory factory = KeyFactory.getInstance("RSA");
+                keys = new KeyPair(
+                        factory.generatePublic(new X509EncodedKeySpec(Base64.decode(pub, Base64.NO_WRAP))),
+                        factory.generatePrivate(new PKCS8EncodedKeySpec(Base64.decode(priv, Base64.NO_WRAP))));
+            } else {
+                KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+                generator.initialize(2048);
+                keys = generator.generateKeyPair();
+            }
+            phoneId = prefs.getString("phone_id", null);
+            if (phoneId == null) phoneId = UUID.randomUUID().toString();
+            SharedPreferences.Editor editor = prefs.edit()
+                    .putString("public", Base64.encodeToString(keys.getPublic().getEncoded(), Base64.NO_WRAP))
+                    .putString("private", Base64.encodeToString(keys.getPrivate().getEncoded(), Base64.NO_WRAP))
+                    .putString("phone_id", phoneId);
+            if (!editor.commit()) throw new IOException("无法保存" + instrument + "本机身份");
+        }
+    }
+
+    private void probe() throws IOException {
+        IOException last = null;
+        for (int attempt = 1; attempt <= 4; attempt++) {
+            Socket socket = new Socket();
+            resources.add(socket);
+            try {
+                Network net = bindNetwork;
+                if (net != null) {
+                    try { net.bindSocket(socket); }
+                    catch (Exception ignored) { }
+                }
+                socket.bind(new InetSocketAddress(local, 0));
+                socket.connect(new InetSocketAddress(remote, CfmotoProtocol.PORT_PROBE), 3000);
+                socket.setSoTimeout(4000);
+                String body = new JSONObject().put("phoneType", "Android")
+                        .put("packageName", context.getPackageName()).toString();
+                OutputStream out = socket.getOutputStream();
+                out.write(TailingProtocol.message(CfmotoProtocol.CMD_PROBE, body));
+                out.flush();
+                CfmotoProtocol.Control reply = CfmotoProtocol.readControl(socket.getInputStream());
+                String text = new String(reply.payload(), StandardCharsets.UTF_8);
+                listener.log(instrument + " 探测#" + attempt + " ← 0x"
+                        + Integer.toHexString(reply.command()) + " " + text);
+                boolean accepted = reply.command() == CfmotoProtocol.CMD_PROBE_ACK
+                        && new JSONObject(text.isEmpty() ? "{}" : text).optBoolean("status");
+                if (!accepted) throw new IOException("仪表拒绝了投屏探测：" + text);
+                listener.log(instrument + " 仪表同意投屏，正在等它回连 10922/10921/10920");
+                return;
+            } catch (Exception e) {
+                last = e instanceof IOException ? (IOException) e : new IOException(e);
+                listener.log(instrument + " 探测 " + remote.getHostAddress() + ":10930 第 " + attempt
+                        + " 次失败：" + e.getMessage());
+                if (attempt < 4) {
+                    try {
+                        Thread.sleep(1200);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+            } finally {
+                try {
+                    socket.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+        throw last != null ? last : new IOException("探测" + instrument + "仪表失败");
+    }
+
+    private void accept(ServerSocket server, int port) {
+        try {
+            while (!closed) {
+                Socket socket = track(server.accept());
+                String peer = socket.getInetAddress().getHostAddress();
+                listener.log(instrument + " ★ 仪表回连 TCP" + port + "（来自 " + peer
+                        + (peer.equals(remote.getHostAddress()) ? "" : "，与填写的仪表地址不同") + "）");
+                socket.setTcpNoDelay(true);
+                socket.setSoTimeout(0);
+                Network net = bindNetwork;
+                if (net != null) {
+                    // 入站连接也尽量钉在车机热点上，避免默认网络切走时回包走错网卡（失败不影响会话）。
+                    try { net.bindSocket(socket); } catch (Exception ignored) { }
+                }
+                if (port == CfmotoProtocol.PORT_VIDEO) {
+                    if (video != null) {
+                        socket.close();
+                        continue;
+                    }
+                    video = socket;
+                    videoArrived.countDown();
+                }
+                threads.execute(() -> handle(socket, port));
+            }
+        } catch (Exception e) {
+            fail(e);
+        }
+    }
+
+    private void handle(Socket socket, int port) {
+        try {
+            if (port == CfmotoProtocol.PORT_CONTROL) {
+                while (!closed) control(socket, CfmotoProtocol.readControl(socket.getInputStream()));
+            } else {
+                InputStream in = socket.getInputStream();
+                while (!closed) media(socket, port, TailingProtocol.readAuxiliary(in));
+            }
+        } catch (Exception e) {
+            // 控制/媒体通道断开只是这一条连接结束，仪表会自己重连；只有视频通道断了才算会话失败。
+            if (port == CfmotoProtocol.PORT_VIDEO) {
+                fail(e);
+            } else {
+                listener.log(instrument + " TCP" + port + " 连接结束：" + e.getClass().getSimpleName()
+                        + (e.getMessage() == null ? "" : ": " + e.getMessage()));
+            }
+        }
+    }
+
+    private void control(Socket socket, CfmotoProtocol.Control request) throws Exception {
+        int command = request.command();
+        String text = new String(request.payload(), StandardCharsets.UTF_8);
+        switch (command) {
+            case CfmotoProtocol.CMD_CHANNEL_CONTROL:
+            case CfmotoProtocol.CMD_CHANNEL_DATA:
+            case CfmotoProtocol.CMD_HEARTBEAT:
+                reply(socket, command, request.identifier(), new byte[0]);
+                break;
+            case CfmotoProtocol.CMD_QUERY_SPEED:
+                // 和 iOS 实现保持一致：只回空包，不编造带宽数字。
+                listener.log(instrument + " 仪表查询链路速度：" + text + " → 回空包");
+                reply(socket, command, request.identifier(), new byte[0]);
+                break;
+            case CfmotoProtocol.CMD_CLIENT_INFO:
+                clientInfo(socket, request, text);
+                break;
+            case CfmotoProtocol.CMD_CHECK_SN:
+                checkSerialNumber(socket, request, text);
+                break;
+            default:
+                // 和 iOS 实现保持一致：不认识的命令只记日志，不回包（乱回会让仪表判定协议违规）。
+                listener.log(instrument + " 控制通道未命名命令 0x" + Integer.toHexString(command)
+                        + "（" + request.payload().length + " 字节）载荷预览=" + preview(request.payload()));
+                break;
+        }
+    }
+
+    private void clientInfo(Socket socket, CfmotoProtocol.Control request, String text) throws Exception {
+        listener.log(instrument + " ★ 仪表自报身份（全文）：" + text);
+        JSONObject info = new JSONObject(text);
+        String name = info.optString("HUName", info.optString("huName", "-"));
+        String huid = info.optString("HUID", info.optString("huid", ""));
+        if (huid.isEmpty()) throw new IOException("仪表自报身份缺少 HUID");
+        if (!name.startsWith("CFMOTO")) listener.log(instrument + " 仪表名与预期不同：" + name + "（继续握手）");
+        instrument = name;
+        JSONObject reply = new JSONObject()
+                .put("pxcVersion", "1.0.2")
+                .put("phoneUUID", phoneId)
+                .put("phoneBrand", Build.BRAND)
+                .put("phoneModel", Build.MODEL)
+                .put("phoneOsVersion", Build.VERSION.RELEASE)
+                .put("phoneOs", "Android")
+                .put("package", context.getPackageName())
+                .put("versionCode", BuildConfig.VERSION_CODE)
+                .put("token", 0)
+                .put("pubkey", Base64.encodeToString(keys.getPublic().getEncoded(), Base64.NO_WRAP))
+                .put("encryptedHUID", Base64.encodeToString(sign(huid), Base64.NO_WRAP))
+                .put("bluetoothName", "CarWithin")
+                .put("supportH264IFrame", 1)
+                .put("supportFunction", 0)
+                .put("appVersionFingerPrint", "carwithin");
+        reply(socket, request.command(), request.identifier(),
+                reply.toString().getBytes(StandardCharsets.UTF_8));
+        identified.countDown();
+        listener.log(instrument + " 仪表型号=" + name + " HUID=" + huid
+                + " channel=" + info.optString("channel", "-")
+                + " flavor=" + info.optString("flavor", "-") + "，已回应本机 RSA 身份");
+    }
+
+    private void checkSerialNumber(Socket socket, CfmotoProtocol.Control request, String text) throws Exception {
+        JSONObject object = new JSONObject(text.isEmpty() ? "{}" : text);
+        String sn = object.optString("sn", "");
+        listener.log(instrument + " SN 校验：" + text);
+        reply(socket, request.command(), request.identifier(), new byte[0]);
+        JSONObject result = new JSONObject().put("isOk", true).put("errCode", 0)
+                .put("errMsg", "").put("id", sn).put("client_set", "easy_conn");
+        write(socket, CfmotoProtocol.control(CfmotoProtocol.CMD_SN_RESULT, 0,
+                result.toString().getBytes(StandardCharsets.UTF_8)));
+        listener.log(instrument + " → SN 校验通过");
+    }
+
+    /** 载荷预览：尽量按文本截前 200 字符，否则给十六进制。 */
+    private static String preview(byte[] payload) {
+        if (payload == null || payload.length == 0) return "(空)";
+        String text = new String(payload, StandardCharsets.UTF_8);
+        boolean printable = text.chars().noneMatch(c -> c < 32 && c != '\n' && c != '\r' && c != '\t');
+        if (printable) return text.length() > 200 ? text.substring(0, 200) + "…" : text;
+        StringBuilder hex = new StringBuilder();
+        for (int i = 0; i < Math.min(payload.length, 64); i++) hex.append(String.format("%02x", payload[i]));
+        return hex + (payload.length > 64 ? "…" : "");
+    }
+
+    private void reply(Socket socket, int command, int identifier, byte[] payload) throws IOException {
+        // 与官方实现一致：控制帧第 4 个 int 恒为 0，不回显仪表的 identifier。
+        write(socket, CfmotoProtocol.control(command + 1, 0, payload));
+    }
+
+    private static void write(Socket socket, byte[] packet) throws IOException {
+        synchronized (socket) {
+            OutputStream out = socket.getOutputStream();
+            out.write(packet);
+            out.flush();
+        }
+    }
+
+    private void media(Socket socket, int port, TailingProtocol.Auxiliary request) throws Exception {
+        switch (request.command()) {
+            case CfmotoProtocol.MEDIA_CONFIG_CAPTURE: {
+                byte[] body = request.payload();
+                listener.log(instrument + " 媒体配置 command=16，长度=" + body.length + "，原始字节=" + hex(body, 64));
+                CfmotoProtocol.Capture capture = CfmotoProtocol.parseCapture(body);
+                {
+                    if (configured.getCount() != 0) {
+                        width = capture.width();
+                        height = capture.height();
+                        // 面板按仪表自报的采集尺寸分档：800 宽是 5 寸；
+                        // 宽 ≥1000 且高 ≤484 是 1024×480 的 6 寸窄屏，只能 25 帧 / 2.5 Mbps；
+                        // 其余（1024×515/516）按 6.2 寸预设。
+                        int requested = Math.max(1, capture.fps());
+                        if (width <= 800) {
+                            fps = requested;
+                            bitrate = 2_500_000 * requested / 25;
+                        } else if (width >= 1000 && height <= 484) {
+                            fps = Math.min(requested, 25);
+                            bitrate = 2_500_000;
+                        } else {
+                            fps = requested;
+                            bitrate = profile.bitrate();
+                        }
+                    } else if (width != capture.width() || height != capture.height()) {
+                        throw new IOException("仪表会话内媒体尺寸发生变化，请重新连接");
+                    }
+                }
+                auxiliary(socket, port, CfmotoProtocol.MEDIA_CONFIG_CAPTURE + 1, request.token(),
+                        CfmotoProtocol.captureReply(capture));
+                configured.countDown();
+                listener.log(instrument + " 仪表要求 " + capture.requestedWidth() + "×" + capture.requestedHeight()
+                        + "，原始帧率=" + (capture.reportedFps() > 0 ? capture.reportedFps() : "缺省")
+                        + "，帧率参考=" + capture.fps() + "，回应编码字段=" + capture.encoder()
+                        + " → 回 17（" + capture.width() + "×" + capture.height() + "）");
+                break;
+            }
+            case CfmotoProtocol.MEDIA_GET_VERSION:
+                auxiliary(socket, port, CfmotoProtocol.MEDIA_GET_VERSION + 1, request.token(), CfmotoProtocol.versionReply());
+                break;
+            case CfmotoProtocol.MEDIA_HEARTBEAT:
+                auxiliary(socket, port, CfmotoProtocol.MEDIA_HEARTBEAT + 1, request.token(), new byte[0]);
+                break;
+            case CfmotoProtocol.MEDIA_CONFIG_EXTEND:
+                auxiliary(socket, port, CfmotoProtocol.MEDIA_CONFIG_EXTEND + 1, request.token(),
+                        CfmotoProtocol.captureExtendReply());
+                listener.log(instrument + " 扩展采集配置 " + request.payload().length + " 字节 → 回 97");
+                break;
+            case CfmotoProtocol.MEDIA_DATA_START:
+                if (configured.getCount() != 0) throw new IOException("仪表在媒体配置前请求开流");
+                videoEpoch++;
+                // 新一轮开流：丢掉上一轮遗留的拉帧请求，避免拿旧请求抢先送帧。
+                frameRequests.clear();
+                auxiliary(socket, port, CfmotoProtocol.MEDIA_DATA_START + 1, request.token(), new byte[0]);
+                mediaStarted.countDown();
+                listener.log(instrument + " 仪表要求开流，已回 113（等待仪表逐帧拉画面）");
+                break;
+            case CfmotoProtocol.MEDIA_DATA_NEXT:
+                frameRequests.offer(1);
+                break;
+            default:
+                listener.log(instrument + " 媒体通道 TCP" + port + " 未命名命令 " + request.command()
+                        + "（" + request.payload().length + " 字节）");
+                break;
+        }
+    }
+
+    private static void auxiliary(Socket socket, int port, int command, int token, byte[] payload) throws IOException {
+        write(socket, TailingProtocol.auxiliary(command, token, payload));
+    }
+
+    int videoEpoch() { return videoEpoch; }
+
+    /** 窥视：仪表手上是否已经有一个待回的 114（不移除，真正消费在 sendAvc 里）。 */
+    boolean frameRequestPending() { return !frameRequests.isEmpty(); }
+
+    void sendAvc(byte[] annexB) throws IOException {
+        check();
+        Socket socket = video;
+        if (socket == null) throw new IOException(instrument + " 视频通道未连接");
+        // 与官方实现一致：一帧只回一个 114，且必须等仪表来拉才写。
+        // 等不到说明仪表已经不再逐帧拉取（退出投屏/改页面），交给上层断会话重连。
+        try {
+            if (frameRequests.poll(10, TimeUnit.SECONDS) == null)
+                throw new SocketTimeoutException(instrument + " 10 秒内没有收到逐帧拉取请求，仪表可能已退出投屏");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException(instrument + " 等待逐帧请求被中断");
+        }
+        check();
+        write(socket, CfmotoProtocol.frame(annexB));
+        framesSent++;
+        if (framesSent <= 5 || framesSent % 60 == 0)
+            listener.log(instrument + " 第 " + framesSent + " 帧 " + annexB.length + " 字节 已送");
+    }
+
+    void check() throws IOException {
+        IOException error = failure;
+        if (error != null) throw error;
+        if (closed) throw new IOException(instrument + " 会话已停止");
+    }
+
+    private void fail(Exception error) {
+        if (closed) return;
+        failure = error instanceof IOException ? (IOException) error : new IOException(error);
+        listener.log(instrument + " 会话失败：" + error.getMessage());
+        close();
+    }
+
+    private byte[] sign(String huid) throws Exception {
+        byte[] message = huid.getBytes(StandardCharsets.UTF_8);
+        int modulus = ((java.security.interfaces.RSAPrivateKey) keys.getPrivate()).getModulus().bitLength() / 8;
+        if (message.length > modulus - 11) throw new IOException("仪表身份长度异常");
+        // 协议是原始 HUID 加 PKCS#1 type 1 填充，不是 SHA 摘要签名。
+        Cipher rsa = Cipher.getInstance("RSA/ECB/PKCS1Padding");
+        rsa.init(Cipher.ENCRYPT_MODE, keys.getPrivate());
+        return rsa.doFinal(message);
+    }
+
+    private static String hex(byte[] bytes, int limit) {
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; i < Math.min(bytes.length, limit); i++) text.append(String.format("%02x", bytes[i]));
+        return text.toString();
+    }
+
+    @Override
+    public void close() {
+        closed = true;
+        // 唤醒还阻塞在 sendAvc 里等 114 的线程，让它走 check() 退出。
+        frameRequests.offer(1);
+        for (Closeable resource : resources) {
+            try {
+                resource.close();
+            } catch (IOException ignored) {
+            }
+        }
+        threads.shutdownNow();
+    }
+}
