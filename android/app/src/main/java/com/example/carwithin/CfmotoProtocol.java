@@ -31,6 +31,11 @@ public final class CfmotoProtocol {
     public static final int CMD_PROBE = 0x70000010;
     public static final int CMD_PROBE_ACK = 0x70000011;
     public static final int CMD_SN_RESULT = 0x201c0;
+    public static final int CMD_MEDIA_FEATURE = 0x10020;
+    public static final int CMD_OTA_FTP_INFO = 0x103a0;
+    public static final int CMD_QUERY_TIME = 0x10450;
+    public static final int CMD_SOCK_SERVER_INFO = 0x104a0;
+    public static final int CMD_LOG_REPORT = 0x10780;
 
     public static final int MEDIA_CONFIG_CAPTURE = 16;
     public static final int MEDIA_GET_VERSION = 48;

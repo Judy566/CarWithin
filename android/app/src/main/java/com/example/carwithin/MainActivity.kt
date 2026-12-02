@@ -439,6 +439,28 @@ class MainActivity : ComponentActivity() {
                                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             Page.DIAGNOSTICS -> {
+                                val prefs = getSharedPreferences("cfmoto_diag", MODE_PRIVATE)
+                                var replyNotify by remember { mutableStateOf(prefs.getBoolean("reply_notify", false)) }
+                                var replyTime by remember { mutableStateOf(prefs.getBoolean("reply_time", false)) }
+                                Group("控制通道兼容") {
+                                    Setting(Icons.Outlined.CheckCircle, Indigo, "应答通知类命令",
+                                        if (replyNotify) "已开启 · 对 0x10780/0x103a0/0x10020/0x104a0 回空包" else "默认关闭 · 不回包，仅记日志",
+                                        trailing = {
+                                            Switch(replyNotify, { checked ->
+                                                replyNotify = checked
+                                                prefs.edit().putBoolean("reply_notify", checked).apply()
+                                            })
+                                        })
+                                    Rule()
+                                    Setting(Icons.Outlined.CheckCircle, Indigo, "应答时间查询",
+                                        if (replyTime) "已开启 · 收到 0x10450 回当前时间" else "默认关闭 · 不回包，仅记日志",
+                                        trailing = {
+                                            Switch(replyTime, { checked ->
+                                                replyTime = checked
+                                                prefs.edit().putBoolean("reply_time", checked).apply()
+                                            })
+                                        })
+                                }
                                 Group("CarLife") {
                                     Setting(Icons.AutoMirrored.Outlined.ArrowForward, Blue, "仅连接 CarLife", enabled = !state.carLifeRunning && service != null) {
                                         service?.startCarLife()

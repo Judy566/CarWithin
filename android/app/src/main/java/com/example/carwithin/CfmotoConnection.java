@@ -24,7 +24,10 @@ import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.X509EncodedKeySpec;
+import java.text.SimpleDateFormat;
+import java.util.Date;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
@@ -70,6 +73,11 @@ final class CfmotoConnection implements AutoCloseable {
     private volatile int bitrate;
     private int framesSent;
     private volatile String instrument = "春风";
+    /** 诊断开关（默认关闭）：通知类控制命令是否回空包、时间查询是否回包。 */
+    private final boolean replyNotify;
+    private final boolean replyTime;
+    /** 控制通道是否已开始每 2 秒主动心跳（每次重连允许重新开始一次）。 */
+    private volatile boolean heartbeatStarted;
     /** 车机热点对应的 Network；出站探测/回连的 socket 显式绑到它，进程默认网络仍可留给移动数据。 */
     private static volatile Network bindNetwork;
 
@@ -86,6 +94,9 @@ final class CfmotoConnection implements AutoCloseable {
         this.height = profile.height();
         this.fps = profile.fps();
         this.bitrate = profile.bitrate();
+        SharedPreferences diag = context.getSharedPreferences("cfmoto_diag", Context.MODE_PRIVATE);
+        this.replyNotify = diag.getBoolean("reply_notify", false);
+        this.replyTime = diag.getBoolean("reply_time", false);
     }
 
     int width() { return width; }
@@ -237,7 +248,16 @@ final class CfmotoConnection implements AutoCloseable {
     private void handle(Socket socket, int port) {
         try {
             if (port == CfmotoProtocol.PORT_CONTROL) {
-                while (!closed) control(socket, CfmotoProtocol.readControl(socket.getInputStream()));
+                while (!closed) {
+                    CfmotoProtocol.Control request = CfmotoProtocol.readControl(socket.getInputStream());
+                    control(socket, request);
+                    if ((request.command() == CfmotoProtocol.CMD_CHANNEL_CONTROL
+                            || request.command() == CfmotoProtocol.CMD_CHANNEL_DATA) && !heartbeatStarted) {
+                        // 控制通道选好之后才由手机侧驱动心跳，和 MotoPlay 客户端一致。
+                        heartbeatStarted = true;
+                        startHeartbeat(socket);
+                    }
+                }
             } else {
                 InputStream in = socket.getInputStream();
                 while (!closed) media(socket, port, TailingProtocol.readAuxiliary(in));
@@ -274,11 +294,53 @@ final class CfmotoConnection implements AutoCloseable {
                 checkSerialNumber(socket, request, text);
                 break;
             default:
-                // 和 iOS 实现保持一致：不认识的命令只记日志，不回包（乱回会让仪表判定协议违规）。
+                if (command == CfmotoProtocol.CMD_LOG_REPORT || command == CfmotoProtocol.CMD_OTA_FTP_INFO
+                        || command == CfmotoProtocol.CMD_MEDIA_FEATURE || command == CfmotoProtocol.CMD_SOCK_SERVER_INFO) {
+                    // 部分固件等这类通知的回包，不回会让链路停滞；默认关，诊断页可开。
+                    if (replyNotify) {
+                        listener.log(instrument + " 控制通道通知 0x" + Integer.toHexString(command)
+                                + " → 回空包（诊断开关已开）");
+                        reply(socket, command, request.identifier(), new byte[0]);
+                    } else {
+                        listener.log(instrument + " 控制通道通知 0x" + Integer.toHexString(command)
+                                + "（" + request.payload().length + " 字节，默认不回包）");
+                    }
+                    break;
+                }
+                if (command == CfmotoProtocol.CMD_QUERY_TIME) {
+                    if (replyTime) {
+                        String now = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(new Date()) + "000000";
+                        listener.log(instrument + " 仪表查询时间 → 回 " + now);
+                        reply(socket, command, request.identifier(), now.getBytes(StandardCharsets.US_ASCII));
+                    } else {
+                        listener.log(instrument + " 仪表查询时间（默认不回包）");
+                    }
+                    break;
+                }
+                // 其余不认识的命令只记日志，不回包（乱回会让仪表判定协议违规）。
                 listener.log(instrument + " 控制通道未命名命令 0x" + Integer.toHexString(command)
                         + "（" + request.payload().length + " 字节）载荷预览=" + preview(request.payload()));
                 break;
         }
+    }
+
+    /** 控制通道每 2 秒主动发一条 0x70000000 心跳，持续到会话结束或连接断开。 */
+    private void startHeartbeat(Socket socket) {
+        listener.log(instrument + " 控制通道已选通，开始每 2 秒主动心跳");
+        threads.execute(() -> {
+            try {
+                while (!closed && !socket.isClosed()) {
+                    Thread.sleep(2000);
+                    if (closed || socket.isClosed()) return;
+                    write(socket, CfmotoProtocol.control(CfmotoProtocol.CMD_HEARTBEAT, 0, new byte[0]));
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } catch (Exception e) {
+                listener.log(instrument + " 主动心跳停止：" + e.getClass().getSimpleName()
+                        + (e.getMessage() == null ? "" : ": " + e.getMessage()));
+            }
+        });
     }
 
     private void clientInfo(Socket socket, CfmotoProtocol.Control request, String text) throws Exception {
@@ -304,6 +366,8 @@ final class CfmotoConnection implements AutoCloseable {
                 .put("bluetoothName", "CarWithin")
                 .put("supportH264IFrame", 1)
                 .put("supportFunction", 0)
+                // 仪表把它 ×1000 当作反向通道读超时；不填会退回 9 秒，导致会话十来秒就被判死。
+                .put("socketTimeoutPeriodWifi", 15)
                 .put("appVersionFingerPrint", "carwithin");
         reply(socket, request.command(), request.identifier(),
                 reply.toString().getBytes(StandardCharsets.UTF_8));
