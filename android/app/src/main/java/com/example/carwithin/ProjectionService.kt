@@ -123,11 +123,16 @@ class ProjectionService : Service() {
         }
         super.onCreate()
 
-        val savedModel = InstrumentModel.entries.find { it.name == settings.getString("model", null) }
+        // 输出选项只保留春风两档：存档若是别的型号（或首次安装），一律回落到春风 5 寸并写回，
+        // 否则会出现“当前输出是九号、菜单里却选不到”的死状态。
+        val savedName = settings.getString("model", null)
+        val savedModel = InstrumentModel.entries.find { it.name == savedName }?.takeIf { it.cfmoto }
+            ?: InstrumentModel.CFMOTO_FIVE
+        if (savedName != savedModel.name) settings.edit().putString("model", savedModel.name).apply()
         mutableState.update {
             it.copy(fps = settings.getInt("fps", 20).takeIf { fps -> fps in listOf(20, 25, 30) } ?: 20,
                 bitrateLevel = settings.getInt("bitrate_level", 0),
-                model = savedModel ?: it.model)
+                model = savedModel)
         }
         refreshSender()
         if (state.value.model.cfmoto) {

@@ -440,11 +440,6 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                             Page.DIAGNOSTICS -> {
-                                Group("CarLife") {
-                                    Setting(Icons.AutoMirrored.Outlined.ArrowForward, Blue, "仅连接 CarLife", enabled = !state.carLifeRunning && service != null) {
-                                        service?.startCarLife()
-                                    }
-                                }
                                 Group("诊断文件") {
                                     Setting(Icons.Outlined.Share, Indigo, "导出诊断日志", "含版本、机型与毫秒时间戳，按时间正序") {
                                         shareFile(DiagnosticLog.export(this@MainActivity), "诊断日志")
@@ -667,7 +662,7 @@ class MainActivity : ComponentActivity() {
                 Setting(Icons.Outlined.Share, Indigo, "当前输出", state.model.title,
                     enabled = state.model.cfmoto || (!state.connected && !state.connecting)) { showModels = true }
                 DropdownMenu(showModels, { showModels = false }) {
-                    InstrumentModel.entries.forEach { model ->
+                    InstrumentModel.entries.filter { it.cfmoto }.forEach { model ->
                         DropdownMenuItem(text = { Text(model.title) }, onClick = {
                             service.selectModel(model)
                             showModels = false
