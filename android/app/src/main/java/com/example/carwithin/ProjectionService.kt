@@ -61,6 +61,10 @@ internal data class ProjectionState(
     val handlebarEnabled: Boolean = false,
     val handlebarQuiet: Int = 140,
     val carComponentReady: Boolean = false,
+    /** 是否在打开 App 时自动连接并投屏（成功投出过一次画面后才显示开关）。 */
+    val autoConnect: Boolean = false,
+    /** 是否成功投出过画面：用于决定是否显示自动连接开关。 */
+    val cfmotoProjected: Boolean = false,
     val logs: List<String> = emptyList(),
 )
 
@@ -112,6 +116,8 @@ class ProjectionService : Service() {
         }
     }
     private var cfmotoNetwork: Network? = null
+    /** 监听系统自己连上来的 Wi-Fi（建议网络走系统，不经过 requestNetwork 回调）。 */
+    private var wifiWatch: ConnectivityManager.NetworkCallback? = null
     private var cfmotoRequest: ConnectivityManager.NetworkCallback? = null
     private val settings by lazy { getSharedPreferences("projection", MODE_PRIVATE) }
 
@@ -132,12 +138,15 @@ class ProjectionService : Service() {
         mutableState.update {
             it.copy(fps = settings.getInt("fps", 0).takeIf { fps -> fps in listOf(0, 20, 25, 30) } ?: 0,
                 bitrateLevel = settings.getInt("bitrate_level", 0),
-                model = savedModel)
+                model = savedModel,
+                autoConnect = settings.getBoolean("auto_connect", false),
+                cfmotoProjected = settings.getBoolean("cfmoto_projected", false))
         }
         refreshSender()
         if (state.value.model.cfmoto) {
             refreshCfmoto()
-            restoreCfmotoSuggestion()
+            syncCfmotoSuggestion()
+            if (state.value.autoConnect) startWifiWatch()
         }
         p2p = P2pController(this, object : P2pController.Listener {
             override fun log(message: String) = record(message)
@@ -225,8 +234,10 @@ class ProjectionService : Service() {
         settings.edit().putString("model", model.name).apply()
         if (model.cfmoto) {
             refreshCfmoto()
-            restoreCfmotoSuggestion()
+            syncCfmotoSuggestion()
+            if (state.value.autoConnect) startWifiWatch()
         } else {
+            stopWifiWatch()
             releaseCfmotoWifi()
             if (route == null) mutableState.update {
                 it.copy(connected = false, wifiSsid = null, wifiAddress = null, connection = "仪表未连接")
@@ -240,15 +251,18 @@ class ProjectionService : Service() {
         val ssid = wifiSsid()
         val target = settings.getString("cfmoto_target", null)?.takeIf { CfmotoProtocol.validIpv4(it) }
             ?: address?.hostAddress?.let { CfmotoProtocol.gateway(it) }.orEmpty()
-        val saved = settings.getString("cfmoto_ssid", null)
+        val saved = settings.getString("cfmoto_ssid", null)?.takeIf { it.isNotBlank() }
         val bridged = state.value.cfmotoBridged
-        // 新款热点是 CFMOTO-xxxxxx；老款是 DIRECT-go-CFMOTO-xxxxxx，两种都认。
-        // “其它 PXC 车型”的热点名不一定是春风前缀，此时只要求连上热点即可，不乱拦。
-        val named = (ssid != null && CfmotoQr.isCfmotoSsid(ssid)) || bridged ||
-            (state.value.model.autoProfile && address != null)
-        // 读不到 SSID（权限/定位关闭）时不阻断投屏，能读到且不是 CFMOTO 才拒绝。
-        val ready = address != null && CfmotoProtocol.validIpv4(target) &&
-            (ssid == null || named || ssid.equals(saved, ignoreCase = true))
+        // 判定只看「当前 SSID 是不是扫码时存下的那个车机热点」，与名字里有没有 CFMOTO 无关，
+        // 这样别的车机（CFDL16-xxxx、NWG150 之类）扫一次码也能正常识别。
+        // 只有还没存过名字（老版本升级上来/没扫过码）时，才退回 CFMOTO 前缀作兜底。
+        val isCfmoto = when {
+            bridged -> true
+            ssid == null -> true // 读不到 SSID（权限/定位关闭）时不阻断投屏
+            saved == null -> CfmotoQr.isCfmotoSsid(ssid)
+            else -> ssid.equals(saved, ignoreCase = true)
+        }
+        val ready = address != null && CfmotoProtocol.validIpv4(target) && isCfmoto
         val previous = state.value
         mutableState.update {
             it.copy(
@@ -259,13 +273,24 @@ class ProjectionService : Service() {
                 connected = ready,
                 connecting = false,
                 connection = when {
-                    address == null -> "未加入热点，点「连接车机 Wi-Fi」或扫码"
+                    address == null -> "未加入热点，去设置页扫码连接车机 Wi-Fi"
                     !CfmotoProtocol.validIpv4(target) -> "仪表地址无效，请填写仪表热点网关"
-                    ssid != null && !named -> "当前 Wi-Fi「" + ssid + "」不是 CFMOTO 热点"
+                    bridged -> "已加入热点（系统隐藏热点名）· 本机 " + address.hostAddress
                     ssid == null -> "已加入热点（系统隐藏热点名）· 本机 " + address.hostAddress
-                    else -> "春风 Wi-Fi 已就绪 · 本机 " + address.hostAddress + " · 仪表 " + target
+                    !isCfmoto -> "当前 Wi-Fi「" + ssid + "」不是车机热点，去设置页扫码连接"
+                    else -> "车机 Wi-Fi 已就绪 · 本机 " + address.hostAddress + " · 仪表 " + target
                 },
             )
+        }
+        // 之前在车机热点上，现在确实离开了（没有 Wi-Fi，或 SSID 变成别的）：解除手动停止的锁。
+        // 只判 connected 会误伤：地址瞬时读不到时也会 false，那样一锁就自己解开了。
+        if (manualStop && previous.connected) {
+            val leftBike = address == null ||
+                (ssid != null && saved != null && !ssid.equals(saved, ignoreCase = true))
+            if (leftBike) {
+                manualStop = false
+                record("车机热点已断开，自动投屏锁定解除（重连后会自动投屏）")
+            }
         }
         if (address != null && (previous.wifiAddress != address.hostAddress || previous.wifiSsid != ssid)) record(
             "春风网络：SSID=" + (ssid ?: "未知") + "，本机 " + address.hostAddress + "，仪表 " + target
@@ -280,9 +305,9 @@ class ProjectionService : Service() {
             return
         }
         settings.edit().putString("cfmoto_ssid", name).putString("cfmoto_password", password).apply()
-        dropSuggestions(name, password)
-        record("已记住车机 Wi-Fi " + name + "，现在尝试直接连接（退出后不会再自动连回）")
         refreshCfmoto()
+        syncCfmotoSuggestion()
+        record("已记住车机 Wi-Fi " + name + "，现在尝试连接")
         connectCfmotoWifi(name, password)
         // 系统加入热点有延迟，短时间内多次刷新地址，连上后自动进入就绪状态。
         for (step in 1..15) {
@@ -356,11 +381,20 @@ class ProjectionService : Service() {
         connectCfmotoWifi(ssid, savedCfmotoPassword())
     }
 
-    /** 扫码/填写后立刻连接，不必等系统在后台自己挑时间；系统会弹一次「连接到此网络」确认。 */
-    private fun connectCfmotoWifi(ssid: String, password: String) {
+    /**
+     * 扫码/填写后立刻连接。自动连接投屏开着时走系统建议网络（静默加入，不弹确认）；
+     * 关着时走原来的 requestNetwork，由系统弹一次「连接到此网络」确认。
+     */
+    private fun connectCfmotoWifi(ssid: String, password: String, outputWhenReady: Boolean = false,
+                                  forceRequest: Boolean = false) {
         if (state.value.wifiSsid.equals(ssid, ignoreCase = true)) {
             record("已在车机热点 " + ssid + " 上")
             refreshCfmoto()
+            return
+        }
+        if (!forceRequest && state.value.autoConnect && applySuggestion(ssid, password)) {
+            record("自动连接已开启：等系统加入 " + ssid + "，不弹连接确认")
+            waitWifiThenOutput(outputWhenReady)
             return
         }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
@@ -417,7 +451,20 @@ class ProjectionService : Service() {
         }
     }
 
-    /** 系统不让直接请求时，只能反复刷新地址；不再登记系统级建议网络，避免退出后还赖在车机热点上。 */
+    /** 建议网络由系统加入，可能要十几秒：期间每 2 秒刷新一次地址，就绪后按需开始投送。 */
+    private fun waitWifiThenOutput(outputWhenReady: Boolean) {
+        for (step in 1..30) {
+            main.postDelayed({
+                if (!state.value.model.cfmoto) return@postDelayed
+                refreshCfmoto()
+                if (outputWhenReady && state.value.connected && output == null && !state.value.outputRunning) {
+                    startOutput(false)
+                }
+            }, step * 2_000L)
+        }
+    }
+
+    /** 系统不让直接请求时，只能反复刷新地址；不在系统里留建议网络，避免退出后还赖在车机热点上。 */
     @Suppress("UNUSED_PARAMETER")
     private fun connectFallback(manager: ConnectivityManager) {
         val saved = settings.getString("cfmoto_ssid", null) ?: return
@@ -440,11 +487,95 @@ class ProjectionService : Service() {
         if (state.value.cfmotoBridged) mutableState.update { it.copy(cfmotoBridged = false) }
     }
 
-    /** 老版本把车机热点登记成了系统建议网络，这里统一撤掉，避免 App 不在前台也自动连回没外网的热点。 */
-    private fun restoreCfmotoSuggestion() {
+    /**
+     * 建议网络是系统建立的，不会走 requestNetwork 的 onAvailable：
+     * 这里单独监听 Wi-Fi，命名为车机热点（或读不到名字但无互联网）就把这张网认成车机网，
+     * 绑定进程与出站 socket，入站 10920~10922 才落到热点上。
+     */
+    private fun startWifiWatch() {
+        if (wifiWatch != null) return
+        val saved = savedCfmotoSsid()
+        if (saved.isBlank()) return
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                if (cfmotoNetwork == network) return
+                val ssid = runCatching { (caps.transportInfo as? android.net.wifi.WifiInfo)?.ssid?.trim('"') }.getOrNull()
+                val named = !ssid.isNullOrBlank() && ssid.equals(saved, ignoreCase = true)
+                val noInternet = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                // 名字对得上就直接认；名字读不到（系统隐藏）时，只认「有 Wi-Fi 但没有互联网」这张网，避免误绑家里的路由。
+                if (!named && !(ssid.isNullOrBlank() && noInternet)) return
+                cfmotoNetwork = network
+                mutableState.update { it.copy(cfmotoBridged = true) }
+                runCatching { manager.bindProcessToNetwork(network) }
+                CfmotoConnection.setBindNetwork(network)
+                record("已接入车机热点" + (if (ssid.isNullOrBlank()) "（系统隐藏热点名）" else " " + ssid) + "：出站走这张网")
+                refreshCfmoto()
+            }
+
+            override fun onLost(network: Network) {
+                if (cfmotoNetwork != network) return
+                cfmotoNetwork = null
+                CfmotoConnection.setBindNetwork(null)
+                runCatching { getSystemService(ConnectivityManager::class.java)?.bindProcessToNetwork(null) }
+                mutableState.update { it.copy(cfmotoBridged = false) }
+                record("车机热点已断开")
+                refreshCfmoto()
+            }
+        }
+        wifiWatch = callback
+        runCatching {
+            manager.registerNetworkCallback(
+                NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(),
+                callback,
+            )
+        }.onFailure {
+            wifiWatch = null
+            record("监听 Wi-Fi 失败：" + it.message)
+        }
+    }
+
+    private fun stopWifiWatch() {
+        val callback = wifiWatch ?: return
+        wifiWatch = null
+        runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(callback) }
+    }
+
+    /**
+     * 建议网络只在「自动连接投屏」开启期间登记，关掉立刻撤回：
+     * 开着时走到车旁由系统静默加入热点；关着时不在系统里留任何痕迹，避免回家也被拉去连车机热点。
+     */
+    private fun syncCfmotoSuggestion() {
         val ssid = settings.getString("cfmoto_ssid", null)?.takeIf { it.isNotBlank() } ?: return
         val password = settings.getString("cfmoto_password", "").orEmpty()
-        dropSuggestions(ssid, password)
+        if (state.value.autoConnect) applySuggestion(ssid, password) else dropSuggestions(ssid, password)
+    }
+
+    /** 把车机热点登记成系统建议网络：进入范围由系统自己加入，不弹「连接到此网络」确认。 */
+    private fun applySuggestion(ssid: String, password: String): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            record("Android 10 以下不支持建议网络，自动连接请在系统 Wi-Fi 里手动保存热点")
+            return false
+        }
+        if (!wifiPermissionGranted()) {
+            record("缺少附近 Wi-Fi 权限，无法登记建议网络")
+            return false
+        }
+        return try {
+            val builder = WifiNetworkSuggestion.Builder().setSsid(ssid)
+            if (password.isNotEmpty()) builder.setWpa2Passphrase(password)
+            val manager = getSystemService(WifiManager::class.java) ?: return false
+            val result = manager.addNetworkSuggestions(listOf(builder.build()))
+            val ok = result == WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS
+            record(
+                if (ok) "已登记建议网络 " + ssid + "：进入范围后系统自动加入"
+                else "登记建议网络失败，状态码 " + result + "，本次改用手动请求"
+            )
+            ok
+        } catch (error: Exception) {
+            record("登记建议网络失败：" + error.message + "，本次改用手动请求")
+            false
+        }
     }
 
     private fun dropSuggestions(ssid: String, password: String) {
@@ -519,6 +650,127 @@ class ProjectionService : Service() {
         if (source != null || output != null) return
         settings.edit().remove("cfmoto_canvas_w").remove("cfmoto_canvas_h").apply()
         record("分辨率：跟随仪表自动")
+    }
+
+    private var foregroundPoll: Runnable? = null
+
+    internal fun setAutoConnect(on: Boolean) {
+        settings.edit().putBoolean("auto_connect", on).apply()
+        mutableState.update { it.copy(autoConnect = on) }
+        if (state.value.model.cfmoto && savedCfmotoSsid().isNotBlank()) {
+            // 开：登记建议网络，之后由系统负责自动加入；关：撤回建议，回到手动/请求式连接。
+            syncCfmotoSuggestion()
+            refreshCfmoto()
+            if (on) startWifiWatch() else stopWifiWatch()
+        }
+        record(if (on) "自动连接投屏：开（Wi-Fi 改为系统建议网络，进入范围自动加入）"
+        else "自动连接投屏：关（Wi-Fi 退回普通连接方式）")
+    }
+
+    /**
+     * App 进入前台：自动连接开着时只在这里判断一次。
+     * 已连上车机热点就投屏；没连上则登记建议网络，前台每 2 秒读一次，最多 90 秒，
+     * 15 秒还没静默连上就主动请求一次（会弹系统确认）。切后台立刻停。
+     */
+    internal fun onAppForeground() {
+        val snapshot = state.value
+        if (!snapshot.autoConnect || !snapshot.model.cfmoto) return
+        if (!snapshot.cfmotoProjected || savedCfmotoSsid().isBlank()) return
+        if (source != null || output != null || snapshot.carLifeRunning) return
+        if (manualStop) {
+            record("自动投屏已暂停：手动停止过，热点断开重连前不再自动启动")
+            return
+        }
+        cancelForegroundPoll()
+        refreshCfmoto()
+        if (state.value.connected) {
+            if (manualStop) {
+                record("自动投屏已暂停：手动停止过，热点断开重连前不再自动启动")
+                return
+            }
+            record("自动投屏：已在车机热点，开始投屏")
+            startProjection()
+            return
+        }
+        val ssid = savedCfmotoSsid()
+        applySuggestion(ssid, savedCfmotoPassword())
+        record("自动投屏：等系统加入 " + ssid + "，最多 90 秒")
+        startForegroundPoll(ssid)
+    }
+
+    /** App 退到后台：只停前台轮询，后台不做任何检测。 */
+    internal fun onAppBackground() {
+        cancelForegroundPoll()
+    }
+
+    private fun cancelForegroundPoll() {
+        foregroundPoll?.let { main.removeCallbacks(it) }
+        foregroundPoll = null
+    }
+
+    private fun startForegroundPoll(ssid: String) {
+        val started = android.os.SystemClock.elapsedRealtime()
+        var forced = false
+        val task = object : Runnable {
+            override fun run() {
+                foregroundPoll = null
+                if (!state.value.autoConnect || !state.value.model.cfmoto) return
+                refreshCfmoto()
+                if (state.value.connected) {
+                    cancelForegroundPoll()
+                    if (manualStop) return
+                    record("自动投屏：已连上 " + ssid + "，开始投屏")
+                    startProjection()
+                    return
+                }
+                val elapsed = android.os.SystemClock.elapsedRealtime() - started
+                if (elapsed >= 90_000L) {
+                    record("自动投屏：90 秒内没等到 " + ssid + "，走近后回到 App 会再试")
+                    return
+                }
+                if (!forced && elapsed >= 15_000L && cfmotoRequest == null) {
+                    forced = true
+                    record("自动投屏：静默加入没成功，主动请求一次（会弹确认）")
+                    connectCfmotoWifi(ssid, savedCfmotoPassword(), forceRequest = true)
+                }
+                foregroundPoll = this
+                main.postDelayed(this, 2_000L)
+            }
+        }
+        foregroundPoll = task
+        main.postDelayed(task, 2_000L)
+    }
+
+    /** 首次真正把画面送进仪表后调用：决定是否显示「打开 App 自动连接」开关。 */
+    private fun markProjected() {
+        if (state.value.cfmotoProjected) return
+        settings.edit().putBoolean("cfmoto_projected", true).apply()
+        mutableState.update { it.copy(cfmotoProjected = true) }
+    }
+
+    /** 首页主按钮：先起 CarLife 会话让预览出画面，同时尝试连接车机热点并投送仪表。 */
+    internal fun startProjection(userStart: Boolean = false) {
+        if (userStart) {
+            manualStop = false
+            pendingRetry = false
+        }
+        if (source != null || output != null || state.value.carLifeRunning) return
+        val model = state.value.model
+        if (model.cfmoto && savedCfmotoSsid().isBlank()) {
+            record("还没有记录车机 Wi-Fi：仍会启动本机 CarLife，但没有仪表可投")
+        }
+        record("启动投屏：先起 CarLife，车机未连接时会自动尝试连热点")
+        launchSender()
+        startCarLife(withInstrument = true, canReconnect = wifiPermissionGranted())
+    }
+
+    private fun wifiPermissionGranted(): Boolean {
+        val permission = if (Build.VERSION.SDK_INT >= 33) {
+            android.Manifest.permission.NEARBY_WIFI_DEVICES
+        } else {
+            android.Manifest.permission.ACCESS_FINE_LOCATION
+        }
+        return checkSelfPermission(permission) == android.content.pm.PackageManager.PERMISSION_GRANTED
     }
 
     internal fun startCarLife(withInstrument: Boolean = false, canReconnect: Boolean = false) {
@@ -658,7 +910,7 @@ class ProjectionService : Service() {
             val ready = state.value.connected
             if (!ready && savedCfmotoSsid().isNotBlank()) {
                 mutableState.update { it.copy(output = "正在连接车机 Wi-Fi，连上后自动投送") }
-                connectCfmotoWifi(savedCfmotoSsid(), savedCfmotoPassword())
+                connectCfmotoWifi(savedCfmotoSsid(), savedCfmotoPassword(), outputWhenReady = true)
                 main.postDelayed({
                     if (state.value.model.cfmoto && state.value.connected && output == null) startOutput(false)
                 }, 8_000L)
@@ -738,8 +990,13 @@ class ProjectionService : Service() {
         handlebar = null
     }
 
+    /** 首页主按钮：用户手动停止投屏，同样要上锁，热点断开重连前不再自动启动。 */
     internal fun stopCarLife() {
+        manualStop = true
+        pendingRetry = false
+        autoOutput = false
         source?.let { finishSource(it, "CarLife 已停止") }
+        mutableState.update { it.copy(output = "投屏已停止") }
     }
 
     private fun finishSource(session: CarLifeSession, message: String) {
@@ -757,10 +1014,15 @@ class ProjectionService : Service() {
         releaseForegroundIfIdle()
     }
 
-    internal fun startOutput(testPattern: Boolean, retry: Boolean = false) {
+    internal fun startOutput(testPattern: Boolean, retry: Boolean = false, userStart: Boolean = false) {
         if (!retry) {
             cfmotoRetry = 0
-            manualStop = false
+            // 只有用户主动点「投送/启动」才解除手动停止的锁；内部自动流程不得解锁。
+            if (userStart) manualStop = false
+        }
+        if (manualStop && !userStart) {
+            record("已手动停止投屏：不自动重启（断开热点重连或手动点启动才会恢复）")
+            return
         }
         if ((!testPattern && source == null) || output != null) return
         val model = state.value.model
@@ -962,6 +1224,7 @@ class ProjectionService : Service() {
     }
 
     override fun onDestroy() {
+        stopWifiWatch()
         releaseCfmotoWifi()
         output?.stop()
         output = null
@@ -1022,6 +1285,7 @@ class ProjectionService : Service() {
         private var sps: ByteArray? = null
         private var pps: ByteArray? = null
         private var received = 0L
+        private var projectedOnce = false
         private var lastReceived = 0L
         private var lastRendered = 0L
         private var lastRequested = 0L
@@ -1068,6 +1332,10 @@ class ProjectionService : Service() {
                 }
                 surfaceDecoder.feed(bytes, key, sps, pps, lastPts, width, height)
                 feedInstrument(bytes, key)
+                if (!projectedOnce) {
+                    projectedOnce = true
+                    dispatch { markProjected() }
+                }
                 report()
             } catch (error: Exception) {
                 dispatch { finishSource(this, "CarLife 视频格式异常 · " + error.message) }
@@ -1165,6 +1433,12 @@ class ProjectionService : Service() {
     @Suppress("DEPRECATION")
     private fun wifiAddress(): Inet4Address? {
         val manager = getSystemService(ConnectivityManager::class.java) ?: return null
+        cfmotoNetwork?.let { bound ->
+            manager.getLinkProperties(bound)?.linkAddresses
+                ?.map { it.address }
+                ?.firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
+                ?.let { return it as? Inet4Address }
+        }
         manager.allNetworks.firstOrNull {
             manager.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
         }?.let { network ->

@@ -26,7 +26,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
@@ -45,6 +44,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -53,7 +54,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.viewinterop.AndroidView
 import com.example.carwithin.ui.theme.CarWithinTheme
@@ -71,7 +71,6 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Build
-import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DateRange
 import androidx.compose.material.icons.outlined.FavoriteBorder
@@ -104,7 +103,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Surface
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
@@ -126,6 +124,8 @@ class MainActivity : ComponentActivity() {
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
             projection = (binder as ProjectionService.LocalBinder).service
+            // 服务绑定晚于 onResume 时补一次前台检查，避免冷启动漏掉自动投屏。
+            if (resumed) projection?.onAppForeground()
         }
 
         override fun onServiceDisconnected(name: ComponentName) {
@@ -228,9 +228,11 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        projection?.onAppForeground()
     }
 
     override fun onPause() {
+        projection?.onAppBackground()
         resumed = false
         super.onPause()
     }
@@ -560,7 +562,7 @@ class MainActivity : ComponentActivity() {
     private fun Home(
         service: ProjectionService, state: ProjectionState, showOutput: () -> Unit, fullScreen: () -> Unit, showLiveSurface: Boolean,
     ) {
-        Group {
+        Group("画面") {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.weight(1f)) {
@@ -573,8 +575,8 @@ class MainActivity : ComponentActivity() {
                 }
                 val canvasRatio = if (state.height > 0) state.width.toFloat() / state.height else 16f / 9f
                 BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    // 横屏时可用高度变小：先按屏高上限算宽度，避免预览框溢出屏幕。
-                    val frameWidth = minOf(maxWidth, LocalConfiguration.current.screenHeightDp.dp * 0.72f * canvasRatio)
+                    // 预览只占屏高一半左右，给下面的连接卡片留位置，避免首页被拉得很长。
+                    val frameWidth = minOf(maxWidth, LocalConfiguration.current.screenHeightDp.dp * 0.50f * canvasRatio)
                     Box(
                         Modifier.width(frameWidth).height(frameWidth / canvasRatio)
                             .clip(RoundedCornerShape(14.dp)).background(UiColor(0xFF080F24)),
@@ -588,7 +590,19 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                Text(state.source, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                val statusText = when {
+                    state.outputRunning -> "投屏中 · " + state.width + "×" + state.height
+                    else -> state.source
+                }
+                Text(statusText, style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Button(
+                    onClick = {
+                        if (state.carLifeRunning) service.stopCarLife() else service.startProjection(userStart = true)
+                    },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    shape = RoundedCornerShape(12.dp),
+                ) { Text(if (state.carLifeRunning) "停止投屏" else "启动投屏") }
                 if (!state.senderInstalled || (state.carWithInstalled && !state.carComponentReady)) {
                     val needComponent = state.carWithInstalled
                     OutlinedButton(
@@ -608,96 +622,66 @@ class MainActivity : ComponentActivity() {
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                if (state.model.cfmoto) {
-                    val savedSsid = state.cfmotoSavedSsid.orEmpty()
-                    val onCarWifi = state.cfmotoBridged ||
-                        (savedSsid.isNotEmpty() && state.wifiSsid.equals(savedSsid, ignoreCase = true))
-                    OutlinedButton(
-                        onClick = {
-                            when {
-                                savedSsid.isEmpty() -> runCatching {
-                                    scanWifiCode.launch(Intent(this@MainActivity, ScanActivity::class.java))
-                                }.onFailure { service.record("无法启动相机扫码：" + it.message) }
-                                onCarWifi -> service.refreshCfmoto()
-                                !hasWifiPermission() -> wifiPermissionForConnect.launch(
-                                    if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
-                                    else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
-                                )
-                                else -> service.connectSavedCfmoto()
-                            }
+            }
+        }
+        if (state.model.cfmoto) {
+            Group("车机连接") {
+                val savedSsid = state.cfmotoSavedSsid.orEmpty()
+                val currentSsid = state.wifiSsid.orEmpty()
+                // 颜色与文案统一用服务算好的 connected：建议网络下 SSID 常被系统隐藏，不能靠名字比对。
+                val detail = when {
+                    savedSsid.isEmpty() -> "未记录 · 去设置页扫码"
+                    state.connected && currentSsid.isNotEmpty() -> "已连接 · " + currentSsid
+                    state.connected -> state.wifiAddress?.let { "已连接 · 本机 " + it } ?: ("已连接 · " + savedSsid)
+                    currentSsid.isEmpty() -> "未连接 · 车机 " + savedSsid
+                    else -> "当前 " + currentSsid + " · 车机 " + savedSsid
+                }
+                Setting(
+                    Icons.Outlined.Share, Blue, "车机 Wi-Fi", detail,
+                    detailColor = if (state.connected) null else MaterialTheme.colorScheme.error,
+                )
+                if (state.cfmotoProjected) {
+                    Rule()
+                    Setting(
+                        Icons.Outlined.Settings, Indigo, "自动连接投屏",
+                        if (state.autoConnect) "已开启" else "已关闭",
+                        trailing = {
+                            Switch(checked = state.autoConnect, onCheckedChange = { service.setAutoConnect(it) })
                         },
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                        shape = RoundedCornerShape(12.dp),
-                    ) {
-                        Text(
-                            when {
-                                savedSsid.isEmpty() -> "未记录车机 Wi-Fi · 点此扫码"
-                                onCarWifi -> "已连接车机 Wi-Fi · " + savedSsid
-                                else -> "连接车机 Wi-Fi · " + savedSsid
-                            },
-                        )
-                    }
-                    Text(
-                        "连上后手机暂时没有互联网，投屏需要它；首次会弹一次系统确认框。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                Button(
-                    onClick = {
-                        if (state.carLifeRunning) service.stopCarLife()
-                        else {
-                            service.launchSender()
-                            service.startCarLife(withInstrument = true, canReconnect = hasWifiPermission())
-                        }
+                Rule()
+                var helpOpen by remember { mutableStateOf(false) }
+                Setting(
+                    Icons.Outlined.Settings, Indigo, "车把控制",
+                    if (state.handlebarEnabled) "已开启" else "未开启 · 需要车机蓝牙",
+                    trailing = {
+                        Switch(checked = state.handlebarEnabled, onCheckedChange = { on ->
+                            if (!on) service.setHandlebar(false)
+                            else if (!hasBluetoothPermission()) bluetoothPermission.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                            else {
+                                service.setHandlebar(true)
+                                requestIgnoreBatteryOptimization()
+                            }
+                        })
                     },
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                    shape = RoundedCornerShape(12.dp),
-                ) { Text(if (state.carLifeRunning) "停止 CarLife" else "启动本机 CarLife") }
-                if (state.model.cfmoto) {
-                    var helpOpen by remember { mutableStateOf(false) }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Button(
-                            onClick = {
-                                if (state.handlebarEnabled) {
-                                    service.setHandlebar(false)
-                                } else if (!hasBluetoothPermission()) {
-                                    bluetoothPermission.launch(Manifest.permission.BLUETOOTH_CONNECT)
-                                } else {
-                                    service.setHandlebar(true)
-                                    requestIgnoreBatteryOptimization()
-                                }
-                            },
-                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (state.handlebarEnabled) UiColor(0xFF5759D4) else UiColor(0xFF5759D4).copy(alpha = 0.20f),
-                                contentColor = if (state.handlebarEnabled) UiColor(0xFFFFFFFF) else UiColor(0xFF5759D4),
-                            ),
-                        ) {
-                            Text(if (state.handlebarEnabled) "车把控制中" else "开启车把控制")
-                        }
-                        OutlinedButton(
-                            onClick = { helpOpen = true },
-                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                            shape = RoundedCornerShape(12.dp),
-                        ) { Text("操作说明") }
-                    }
-                    if (helpOpen) {
-                        AlertDialog(
-                            onDismissRequest = { helpOpen = false },
-                            confirmButton = { TextButton({ helpOpen = false }) { Text("知道了") } },
-                            title = { Text("车把控制说明") },
-                            text = {
-                                Text(
-                                    "需要在车机蓝牙中连接手机才能使用车把控制功能。\n\n" +
-                                        "开启车把控制前如播放音乐请先调整好音乐音量，否则开启后无法调整。\n\n" +
-                                        "单击上下键切换，三击上键确认，三击下键返回。\n\n" +
-                                        "上下键长按切换音乐，SET 键播放暂停等原按键功能正常使用。",
-                                )
-                            },
-                        )
-                    }
+                )
+                Rule()
+                Setting(Icons.Outlined.Info, Blue, "操作说明", "车把按键的使用方式") { helpOpen = true }
+                if (helpOpen) {
+                    AlertDialog(
+                        onDismissRequest = { helpOpen = false },
+                        confirmButton = { TextButton({ helpOpen = false }) { Text("知道了") } },
+                        title = { Text("车把控制说明") },
+                        text = {
+                            Text(
+                                "需要在车机蓝牙中连接手机才能使用车把控制功能。\n\n" +
+                                    "开启车把控制前如播放音乐请先调整好音乐音量，否则开启后无法调整。\n\n" +
+                                    "单击上下键切换，三击上键确认，三击下键返回。\n\n" +
+                                    "上下键长按切换音乐，SET 键播放暂停等原按键功能正常使用。",
+                            )
+                        },
+                    )
                 }
             }
         }
@@ -776,8 +760,6 @@ class MainActivity : ComponentActivity() {
                     Setting(Icons.Outlined.Share, Indigo, "安装百度 CarLife+", "应用商店") { installCarLife() }
                 }
             }
-            Rule()
-            Setting(Icons.Outlined.CheckCircle, Blue, state.connection)
             if (state.model.cfmoto) {
                 Rule()
                 var bitrateMenu by remember { mutableStateOf(false) }
@@ -807,12 +789,12 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 Rule()
-                Setting(Icons.Outlined.Share, Indigo, "刷新 Wi-Fi",
+                Setting(Icons.Outlined.Share, Indigo, "刷新网络状态",
                     state.wifiSsid ?: state.wifiAddress?.let { "已连接 · " + it } ?: "未加入热点") {
                     service.refreshCfmoto()
                 }
                 Rule()
-                Setting(Icons.Outlined.Settings, Indigo, "手动连接车机 Wi-Fi",
+                Setting(Icons.Outlined.Settings, Indigo, "手动连接",
                     state.cfmotoSavedSsid?.let {
                         if (service.savedCfmotoPassword().isEmpty()) it + "（无密码）" else it + " · 密码已记住"
                     } ?: "未记住") {
@@ -825,11 +807,11 @@ class MainActivity : ComponentActivity() {
                             if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
                             else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
                         )
-                        service.record("允许附近 Wi-Fi 设备权限后，再点一次「手动连接车机 Wi-Fi」")
+                        service.record("允许附近 Wi-Fi 设备权限后，再点一次「手动连接」")
                     }
                 }
                 Rule()
-                Setting(Icons.Outlined.Search, Blue, "扫码连接车机 Wi-Fi", "识别仪表二维码") {
+                Setting(Icons.Outlined.Search, Blue, "扫码连接", "识别仪表二维码") {
                     runCatching {
                         scanWifiCode.launch(android.content.Intent(this@MainActivity, ScanActivity::class.java))
                     }.onFailure { service.record("无法启动相机扫码：" + it.message) }
@@ -841,33 +823,43 @@ class MainActivity : ComponentActivity() {
                     targetText = state.cfmotoTarget
                     editTarget = true
                 }
-                Rule()
-                Setting(Icons.Outlined.Build, Indigo, "车把控制",
-                    if (state.handlebarEnabled) "车把控制中" else "未开启 · 在首页开启")
                 var quiet by remember(state.handlebarQuiet) { mutableStateOf(state.handlebarQuiet.toFloat()) }
-                Column(Modifier.padding(horizontal = 20.dp, vertical = 10.dp)) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("车把按键连击判断", style = MaterialTheme.typography.bodyMedium)
-                        Text(
-                            when {
-                                quiet <= 195f -> "快"
-                                quiet >= 275f -> "慢"
-                                else -> "适中"
-                            } + " · " + quiet.toInt() + "ms",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp).fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 6.dp)) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("车把按键连击判断", style = MaterialTheme.typography.bodyMedium)
+                                Text("两次按键之间的判定窗口",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Text(quiet.toInt().toString() + " ms",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary)
+                        }
+                        Slider(
+                            value = quiet,
+                            onValueChange = { quiet = it },
+                            valueRange = 130f..320f,
+                            onValueChangeFinished = {
+                                service.setHandlebarQuiet(quiet.toInt())
+                            },
+                            colors = SliderDefaults.colors(
+                                thumbColor = MaterialTheme.colorScheme.primary,
+                                activeTrackColor = MaterialTheme.colorScheme.primary,
+                                inactiveTrackColor = MaterialTheme.colorScheme.outlineVariant,
+                            ),
                         )
-                    }
-                    Slider(
-                        value = quiet,
-                        onValueChange = { quiet = it },
-                        valueRange = 130f..320f,
-                        onValueChangeFinished = { service.setHandlebarQuiet(quiet.toInt()) },
-                    )
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("快", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text("适中", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text("慢", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            listOf("快 150", "适中 230", "慢 320").forEach {
+                                Text(it, style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
                     }
                 }
             } else if (!state.connected && !state.connecting) {
@@ -893,18 +885,12 @@ class MainActivity : ComponentActivity() {
                 Setting(ImageVector.vectorResource(R.drawable.ic_stop_screen), Red, "停止仪表投屏") { service.pauseOutput() }
             } else {
                 Setting(Icons.Outlined.PlayArrow, Blue, "投送 CarLife", enabled = state.connected && state.carLifeRunning) {
-                    service.startOutput(false)
+                    service.startOutput(false, userStart = true)
                 }
                 Rule()
-                Setting(ImageVector.vectorResource(R.drawable.ic_test_grid), Orange, "动态测试图", enabled = state.connected) { service.startOutput(true) }
+                Setting(ImageVector.vectorResource(R.drawable.ic_test_grid), Orange, "动态测试图", enabled = state.connected) { service.startOutput(true, userStart = true) }
             }
         }
-        Text(
-            if (state.model.cfmoto) "让手机 Wi-Fi 加入仪表热点（CFMOTO-xxxxxx），仪表停在「手机互联」页面并退出官方投屏 App。春风使用 PXC 会话：本机监听 10920/10921/10922，探测仪表 10930。"
-            else "让仪表进入投屏模式，再扫描并选择对应设备。",
-            Modifier.padding(horizontal = 8.dp),
-            color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
-        )
         if (editTarget) {
             AlertDialog(
                 onDismissRequest = { editTarget = false },
@@ -1067,7 +1053,8 @@ private fun Rule() = HorizontalDivider(Modifier.padding(start = 66.dp, end = 16.
 @Composable
 private fun Setting(
     icon: ImageVector, accent: UiColor, label: String, detail: String? = null,
-    enabled: Boolean = true, external: Boolean = false, trailing: (@Composable () -> Unit)? = null, onClick: (() -> Unit)? = null,
+    enabled: Boolean = true, external: Boolean = false, trailing: (@Composable () -> Unit)? = null,
+    detailColor: UiColor? = null, onClick: (() -> Unit)? = null,
 ) {
     val action = if (onClick == null) Modifier else Modifier.clickable(enabled = enabled, onClick = onClick)
     Row(
@@ -1080,20 +1067,16 @@ private fun Setting(
         Box(Modifier.size(36.dp).background(tileColor, RoundedCornerShape(10.dp)), contentAlignment = Alignment.Center) {
             Icon(icon, contentDescription = null, tint = UiColor.White, modifier = Modifier.size(22.dp))
         }
-        val longDetail = detail != null && detail.orEmpty().length > 12
+        // 统一行结构：标题单行 + 副标题单行，右侧只放一个控件，避免三块内容互相挤。
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(label, style = MaterialTheme.typography.bodyMedium,
-                maxLines = 3, overflow = TextOverflow.Ellipsis,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
                 color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)
-            if (longDetail) Text(detail.orEmpty(), style = MaterialTheme.typography.bodySmall,
-                maxLines = 4, overflow = TextOverflow.Ellipsis,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (!detail.isNullOrEmpty()) Text(detail,
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                color = detailColor ?: MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        if (detail != null && !longDetail) Text(detail,
-            modifier = Modifier.widthIn(max = 168.dp),
-            style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.End,
-            maxLines = 3, overflow = TextOverflow.Ellipsis,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
         if (trailing != null) trailing()
         else if (onClick != null && enabled) Icon(
             if (external) ImageVector.vectorResource(R.drawable.ic_external_link)
