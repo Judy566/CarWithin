@@ -603,17 +603,16 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     shape = RoundedCornerShape(12.dp),
                 ) { Text(if (state.carLifeRunning) "停止投屏" else "启动投屏") }
-                if (!state.senderInstalled || (state.carWithInstalled && !state.carComponentReady)) {
-                    val needComponent = state.carWithInstalled
+                if (!state.senderInstalled) {
                     OutlinedButton(
-                        onClick = { if (needComponent) service.launchSender() else installCarLife() },
+                        onClick = { if (state.carWithInstalled) service.launchSender() else installCarLife() },
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                         shape = RoundedCornerShape(12.dp),
                     ) {
-                        Text(if (needComponent) "在 CarWith 里装 CarLife 组件" else "去应用商店装百度 CarLife+")
+                        Text(if (state.carWithInstalled) "打开 CarWith 装 CarLife 组件" else "去应用商店装百度 CarLife+")
                     }
                     Text(
-                        if (needComponent) {
+                        if (state.carWithInstalled) {
                             "推荐用 CarLife+ 组件版：进 CarWith 的「CarLife → 无线连接」，它会提示安装组件，装上就能投屏。"
                         } else {
                             "没有可用的 CarLife+ 组件时，再单独装百度 CarLife+ 也可以，小米、OPPO 都通用。"
@@ -621,6 +620,14 @@ class MainActivity : ComponentActivity() {
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                } else if (state.carWithInstalled && !state.carComponentReady) {
+                    // 组件已装、只是还没拉起：不再提示「安装」，只提示进哪一步。
+                    Text(
+                        "CarWith 已安装。进 CarWith 的「CarLife → 无线连接」并停在那一页，回来自动连。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    TextButton(onClick = { service.launchSender() }) { Text("打开 CarWith") }
                 }
             }
         }
@@ -750,7 +757,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
-            if (!state.senderInstalled || (state.carWithInstalled && !state.carComponentReady)) {
+            if (!state.senderInstalled) {
                 Rule()
                 if (state.carWithInstalled) {
                     Setting(Icons.Outlined.Share, Indigo, "安装 CarLife+ 组件", "进 CarWith 无线连接页") {
@@ -758,6 +765,11 @@ class MainActivity : ComponentActivity() {
                     }
                 } else {
                     Setting(Icons.Outlined.Share, Indigo, "安装百度 CarLife+", "应用商店") { installCarLife() }
+                }
+            } else if (state.carWithInstalled && !state.carComponentReady) {
+                Rule()
+                Setting(Icons.Outlined.Share, Indigo, "打开 CarWith", "进「CarLife → 无线连接」后即可投屏") {
+                    service.launchSender()
                 }
             }
             if (state.model.cfmoto) {

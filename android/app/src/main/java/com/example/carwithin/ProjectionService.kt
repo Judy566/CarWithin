@@ -673,6 +673,8 @@ class ProjectionService : Service() {
      * 15 秒还没静默连上就主动请求一次（会弹系统确认）。切后台立刻停。
      */
     internal fun onAppForeground() {
+        // 装完组件/进过 CarWith 之后切回来，状态要重新算一次，提示才会自己消掉。
+        refreshSender()
         val snapshot = state.value
         if (!snapshot.autoConnect || !snapshot.model.cfmoto) return
         if (!snapshot.cfmotoProjected || savedCfmotoSsid().isBlank()) return
@@ -854,15 +856,22 @@ class ProjectionService : Service() {
     }
 
     /** 试一下 127.0.0.1:7240 有没有人监听。 */
+    /** 试一下本机 CarLife 端口有没有人监听：不同发送端/版本监听的端口不一样，任一通即算就绪。 */
     private fun loopbackReady(): Boolean {
         loopbackGate.unbind()
-        return try {
-            java.net.Socket().use { socket ->
-                socket.connect(java.net.InetSocketAddress("127.0.0.1", 7240), 400)
+        try {
+            for (port in LOOPBACK_PORTS) {
+                val ok = try {
+                    java.net.Socket().use { socket ->
+                        socket.connect(java.net.InetSocketAddress("127.0.0.1", port), 300)
+                    }
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+                if (ok) return true
             }
-            true
-        } catch (_: Exception) {
-            false
+            return false
         } finally {
             loopbackGate.rebind()
         }
@@ -1460,6 +1469,9 @@ class ProjectionService : Service() {
     }
 
     companion object {
+        /** 发送端可能监听的本地端口：任一通即说明 CarLife 服务已经起来。 */
+        private val LOOPBACK_PORTS = listOf(7240, 8240, 9240, 9241, 9340)
+
         /** 诊断页不需要的噪音行：统计、心跳、抓包细节。 */
         private val NOISE = listOf(
             "FPS", "手机耗时", "新来源帧", "封包", "节奏", "RTCP", "KCP待确认",
