@@ -65,6 +65,10 @@ internal data class ProjectionState(
     val autoConnect: Boolean = false,
     /** 是否成功投出过画面：用于决定是否显示自动连接开关。 */
     val cfmotoProjected: Boolean = false,
+    /** 缺 Wi-Fi 权限时递增：界面据此主动弹一次权限框，避免 requestNetwork 被系统静默拒绝。 */
+    val permissionAlert: Int = 0,
+    /** 上次启动投屏卡在“还没连上车机 Wi-Fi”：授权并连上后要接着把这单投出去。 */
+    val pendingWifiStart: Boolean = false,
     val logs: List<String> = emptyList(),
 )
 
@@ -416,6 +420,14 @@ class ProjectionService : Service() {
                 CfmotoConnection.setBindNetwork(network)
                 record("已连接车机热点 " + ssid)
                 refreshCfmoto()
+                if (state.value.pendingWifiStart) {
+                    main.postDelayed({
+                        if (state.value.pendingWifiStart && state.value.connected && output == null) {
+                            record("车机 Wi-Fi 已就绪，继续刚才的投屏")
+                            startProjection(userStart = false)
+                        }
+                    }, 1_500L)
+                }
                 for (step in 1..10) {
                     main.postDelayed({ if (state.value.model.cfmoto && !state.value.connected) refreshCfmoto() }, step * 2_000L)
                 }
@@ -435,15 +447,30 @@ class ProjectionService : Service() {
             }
         }
         cfmotoRequest = callback
+        record("热点请求：" + ssid + " · API " + Build.VERSION.SDK_INT + " · 附近 Wi-Fi 设备权限 " + wifiPermissionState())
         record("正在连接车机热点 " + ssid + "，系统会弹一次确认")
         try {
             manager.requestNetwork(request, callback, 45_000)
         } catch (error: SecurityException) {
-            record("连接车机热点被系统拒绝（缺少网络状态权限）：" + error.message)
-            connectFallback(manager)
+            record("连接车机热点被系统拒绝（缺附近 Wi-Fi 设备权限）：" + error.message)
+            mutableState.update { it.copy(permissionAlert = it.permissionAlert + 1) }
         } catch (error: Exception) {
-            record("连接车机热点失败：" + error.message)
+            record("连接车机热点失败（" + error.javaClass.simpleName + "）：" + error.message)
         }
+    }
+
+    /** 权限自检：NEARBY_WIFI_DEVICES（33+）与 ACCESS_FINE_LOCATION 的实际授予状态，随日志带出。 */
+    private fun wifiPermissionState(): String {
+        val local = if (Build.VERSION.SDK_INT >= 37)
+            checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK") == android.content.pm.PackageManager.PERMISSION_GRANTED
+        else true
+        val nearby = if (Build.VERSION.SDK_INT >= 33)
+            checkSelfPermission(android.Manifest.permission.NEARBY_WIFI_DEVICES) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        else true
+        val fine = checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        return (if (local) "LOCAL=有" else "LOCAL=无") + " · " +
+            (if (nearby) "NEARBY=有" else "NEARBY=无") + " · " + (if (fine) "FINE=有" else "FINE=无")
     }
 
     /** 建议网络由系统加入，可能要十几秒：期间每 2 秒刷新一次地址，就绪后按需开始投送。 */
@@ -897,7 +924,7 @@ class ProjectionService : Service() {
             refreshCfmoto()
             val ready = state.value.connected
             if (!ready && savedCfmotoSsid().isNotBlank()) {
-                mutableState.update { it.copy(output = "正在连接车机 Wi-Fi，连上后自动投送") }
+                mutableState.update { it.copy(output = "正在连接车机 Wi-Fi，连上后自动投送", pendingWifiStart = true) }
                 connectCfmotoWifi(savedCfmotoSsid(), savedCfmotoPassword(), outputWhenReady = true)
                 main.postDelayed({
                     if (state.value.model.cfmoto && state.value.connected && output == null) startOutput(false)
@@ -983,6 +1010,7 @@ class ProjectionService : Service() {
         manualStop = true
         pendingRetry = false
         autoOutput = false
+        mutableState.update { it.copy(pendingWifiStart = false) }
         source?.let { finishSource(it, "CarLife 已停止") }
         mutableState.update { it.copy(output = "投屏已停止") }
     }
@@ -1082,6 +1110,7 @@ class ProjectionService : Service() {
         mutableState.update { it.copy(
             outputRunning = true,
             testPattern = testPattern,
+            pendingWifiStart = false,
             output = if (testPattern) "正在发送动态测试图" else "等待 CarLife 画面",
         ) }
         sender.execute { session.run() }

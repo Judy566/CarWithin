@@ -143,9 +143,16 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+    /** 首页「启动投屏」缺权限时记一笔：授权后直接启动投屏，而不是只连 Wi-Fi。 */
+    private var startAfterWifiGrant = false
+
     private val wifiPermissionForConnect = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        if (hasWifiPermission()) projection?.connectSavedCfmoto()
-        else projection?.record("请授予附近 Wi-Fi 设备权限，然后再点「连接车机 Wi-Fi」")
+        val granted = hasWifiPermission()
+        val start = startAfterWifiGrant
+        startAfterWifiGrant = false
+        if (granted) {
+            if (start) projection?.startProjection(userStart = true) else projection?.connectSavedCfmoto()
+        } else projection?.record("没有授予本地网络/附近设备权限，Wi-Fi 无法自动连接；可在系统设置里打开后再试")
     }
     private val bluetoothPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         projection?.setHandlebar(granted)
@@ -154,6 +161,11 @@ class MainActivity : ComponentActivity() {
     private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         if (hasWifiPermission()) projection?.scan()
         else projection?.record("请授予附近 Wi-Fi 设备或精确位置权限，然后重新扫描")
+    }
+    /** 扫码前先要 Wi-Fi 权限：没有它 requestNetwork 会被系统直接拒掉，连确认框都不会弹。 */
+    private val scanWifiPermission = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        if (hasWifiPermission()) openWifiScanner()
+        else projection?.record("请授予附近 Wi-Fi 设备权限，然后再点「扫码连接」")
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -263,6 +275,10 @@ class MainActivity : ComponentActivity() {
         val service = projection
         val state = service?.state?.collectAsState()?.value ?: ProjectionState()
         val idle = service != null && !state.carLifeRunning && !state.outputRunning && !state.connecting
+        // 服务里 requestNetwork 被系统以缺权限拒绝时，回到界面补一次权限申请。
+        LaunchedEffect(state.permissionAlert) {
+            if (state.permissionAlert > 0 && !hasWifiPermission()) wifiPermissionForConnect.launch(wifiPermissions())
+        }
         fun back() {
             page = when (page) {
                 Page.ABOUT, Page.DIAGNOSTICS -> Page.SETTINGS
@@ -631,7 +647,12 @@ class MainActivity : ComponentActivity() {
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Button(
                     onClick = {
-                        if (state.carLifeRunning) service.stopCarLife() else service.startProjection(userStart = true)
+                        if (state.carLifeRunning) {
+                            service.stopCarLife()
+                        } else if (!hasWifiPermission()) {
+                            startAfterWifiGrant = true
+                            wifiPermissionForConnect.launch(wifiPermissions())
+                        } else service.startProjection(userStart = true)
                     },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     shape = RoundedCornerShape(12.dp),
@@ -856,10 +877,11 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 Rule()
-                Setting(Icons.Outlined.Search, Blue, "扫码连接", "识别仪表二维码") {
-                    runCatching {
-                        scanWifiCode.launch(android.content.Intent(this@MainActivity, ScanActivity::class.java))
-                    }.onFailure { service.record("无法启动相机扫码：" + it.message) }
+                Setting(
+                    Icons.Outlined.Search, Blue, "扫码连接", "识别仪表二维码",
+                ) {
+                    if (hasWifiPermission()) openWifiScanner()
+                    else scanWifiPermission.launch(wifiPermissions())
                 }
 
                 Rule()
@@ -1054,10 +1076,28 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Android 17（API 37）起「附近的设备」组的实际钥匙是 ACCESS_LOCAL_NETWORK，NEARBY 已不再弹框。 */
+    private fun localNetworkPermission(): String = "android.permission.ACCESS_LOCAL_NETWORK"
+
     private fun hasWifiPermission(): Boolean {
-        val permission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.NEARBY_WIFI_DEVICES
-        else Manifest.permission.ACCESS_FINE_LOCATION
+        val permission = when {
+            Build.VERSION.SDK_INT >= 37 -> localNetworkPermission()
+            Build.VERSION.SDK_INT >= 33 -> Manifest.permission.NEARBY_WIFI_DEVICES
+            else -> Manifest.permission.ACCESS_FINE_LOCATION
+        }
         return checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun wifiPermissions(): Array<String> = when {
+        Build.VERSION.SDK_INT >= 37 -> arrayOf(localNetworkPermission(), Manifest.permission.NEARBY_WIFI_DEVICES)
+        Build.VERSION.SDK_INT >= 33 -> arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
+        else -> arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+    }
+
+    private fun openWifiScanner() {
+        runCatching {
+            scanWifiCode.launch(android.content.Intent(this@MainActivity, ScanActivity::class.java))
+        }.onFailure { projection?.record("无法启动相机扫码：" + it.message) }
     }
 
     private fun scan() {
