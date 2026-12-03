@@ -118,6 +118,7 @@ class ProjectionService : Service() {
     private var cfmotoNetwork: Network? = null
     /** 监听系统自己连上来的 Wi-Fi（建议网络走系统，不经过 requestNetwork 回调）。 */
     private var wifiWatch: ConnectivityManager.NetworkCallback? = null
+    private var lastNetEventRefresh = 0L
     private var cfmotoRequest: ConnectivityManager.NetworkCallback? = null
     private val settings by lazy { getSharedPreferences("projection", MODE_PRIVATE) }
 
@@ -145,8 +146,8 @@ class ProjectionService : Service() {
         refreshSender()
         if (state.value.model.cfmoto) {
             refreshCfmoto()
-            syncCfmotoSuggestion()
-            if (state.value.autoConnect) startWifiWatch()
+            clearOldSuggestions()
+            startWifiWatch()
         }
         p2p = P2pController(this, object : P2pController.Listener {
             override fun log(message: String) = record(message)
@@ -234,8 +235,8 @@ class ProjectionService : Service() {
         settings.edit().putString("model", model.name).apply()
         if (model.cfmoto) {
             refreshCfmoto()
-            syncCfmotoSuggestion()
-            if (state.value.autoConnect) startWifiWatch()
+            clearOldSuggestions()
+            startWifiWatch()
         } else {
             stopWifiWatch()
             releaseCfmotoWifi()
@@ -306,7 +307,7 @@ class ProjectionService : Service() {
         }
         settings.edit().putString("cfmoto_ssid", name).putString("cfmoto_password", password).apply()
         refreshCfmoto()
-        syncCfmotoSuggestion()
+        clearOldSuggestions()
         record("已记住车机 Wi-Fi " + name + "，现在尝试连接")
         connectCfmotoWifi(name, password)
         // 系统加入热点有延迟，短时间内多次刷新地址，连上后自动进入就绪状态。
@@ -382,19 +383,13 @@ class ProjectionService : Service() {
     }
 
     /**
-     * 扫码/填写后立刻连接。自动连接投屏开着时走系统建议网络（静默加入，不弹确认）；
-     * 关着时走原来的 requestNetwork，由系统弹一次「连接到此网络」确认。
+     * 扫码/填写后立刻连接：requestNetwork 临时绑定这张网。热点若已存进系统，系统不会再弹确认。
      */
     private fun connectCfmotoWifi(ssid: String, password: String, outputWhenReady: Boolean = false,
                                   forceRequest: Boolean = false) {
         if (state.value.wifiSsid.equals(ssid, ignoreCase = true)) {
             record("已在车机热点 " + ssid + " 上")
             refreshCfmoto()
-            return
-        }
-        if (!forceRequest && state.value.autoConnect && applySuggestion(ssid, password)) {
-            record("自动连接已开启：等系统加入 " + ssid + "，不弹连接确认")
-            waitWifiThenOutput(outputWhenReady)
             return
         }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
@@ -479,12 +474,14 @@ class ProjectionService : Service() {
             runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(callback) }
         }
         cfmotoRequest = null
-        if (cfmotoNetwork != null) {
+        // 只撤自己这次 requestNetwork 的绑定；wifiWatch 认到的车机网由它自己的 onLost 处理，
+        // 两边都无条件解绑会把对方正在用的网一起拆掉（这正是 1.0.68 掉线的原因之一）。
+        if (wifiWatch == null && cfmotoNetwork != null) {
             runCatching { getSystemService(ConnectivityManager::class.java)?.bindProcessToNetwork(null) }
             cfmotoNetwork = null
+            CfmotoConnection.setBindNetwork(null)
         }
-        CfmotoConnection.setBindNetwork(null)
-        if (state.value.cfmotoBridged) mutableState.update { it.copy(cfmotoBridged = false) }
+        if (wifiWatch == null && state.value.cfmotoBridged) mutableState.update { it.copy(cfmotoBridged = false) }
     }
 
     /**
@@ -499,6 +496,8 @@ class ProjectionService : Service() {
         val manager = getSystemService(ConnectivityManager::class.java) ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                // 不管认不认成车机网，都刷新一次：开关 Wi‑Fi、切热点时首页状态要跟着变。
+                refreshFromNetworkEvent()
                 if (cfmotoNetwork == network) return
                 val ssid = runCatching { (caps.transportInfo as? android.net.wifi.WifiInfo)?.ssid?.trim('"') }.getOrNull()
                 val named = !ssid.isNullOrBlank() && ssid.equals(saved, ignoreCase = true)
@@ -514,7 +513,11 @@ class ProjectionService : Service() {
             }
 
             override fun onLost(network: Network) {
-                if (cfmotoNetwork != network) return
+                if (cfmotoNetwork != network) {
+                    // 断的不是车机网（比如关了 Wi‑Fi 或切到别的热点）：状态同样要更新。
+                    refreshFromNetworkEvent()
+                    return
+                }
                 cfmotoNetwork = null
                 CfmotoConnection.setBindNetwork(null)
                 runCatching { getSystemService(ConnectivityManager::class.java)?.bindProcessToNetwork(null) }
@@ -535,47 +538,24 @@ class ProjectionService : Service() {
         }
     }
 
+    /** 网络事件可能刷得很密（能力变化会反复回调），800ms 内只重算一次，避免界面抖动。 */
+    private fun refreshFromNetworkEvent() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastNetEventRefresh < 800L) return
+        lastNetEventRefresh = now
+        refreshCfmoto()
+    }
+
     private fun stopWifiWatch() {
         val callback = wifiWatch ?: return
         wifiWatch = null
         runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(callback) }
     }
 
-    /**
-     * 建议网络只在「自动连接投屏」开启期间登记，关掉立刻撤回：
-     * 开着时走到车旁由系统静默加入热点；关着时不在系统里留任何痕迹，避免回家也被拉去连车机热点。
-     */
-    private fun syncCfmotoSuggestion() {
+    /** 1.0.67/68 曾把热点登记成系统建议网络，升级后统一清掉，回到 requestNetwork。 */
+    private fun clearOldSuggestions() {
         val ssid = settings.getString("cfmoto_ssid", null)?.takeIf { it.isNotBlank() } ?: return
-        val password = settings.getString("cfmoto_password", "").orEmpty()
-        if (state.value.autoConnect) applySuggestion(ssid, password) else dropSuggestions(ssid, password)
-    }
-
-    /** 把车机热点登记成系统建议网络：进入范围由系统自己加入，不弹「连接到此网络」确认。 */
-    private fun applySuggestion(ssid: String, password: String): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            record("Android 10 以下不支持建议网络，自动连接请在系统 Wi-Fi 里手动保存热点")
-            return false
-        }
-        if (!wifiPermissionGranted()) {
-            record("缺少附近 Wi-Fi 权限，无法登记建议网络")
-            return false
-        }
-        return try {
-            val builder = WifiNetworkSuggestion.Builder().setSsid(ssid)
-            if (password.isNotEmpty()) builder.setWpa2Passphrase(password)
-            val manager = getSystemService(WifiManager::class.java) ?: return false
-            val result = manager.addNetworkSuggestions(listOf(builder.build()))
-            val ok = result == WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS
-            record(
-                if (ok) "已登记建议网络 " + ssid + "：进入范围后系统自动加入"
-                else "登记建议网络失败，状态码 " + result + "，本次改用手动请求"
-            )
-            ok
-        } catch (error: Exception) {
-            record("登记建议网络失败：" + error.message + "，本次改用手动请求")
-            false
-        }
+        dropSuggestions(ssid, settings.getString("cfmoto_password", "").orEmpty())
     }
 
     private fun dropSuggestions(ssid: String, password: String) {
@@ -659,9 +639,9 @@ class ProjectionService : Service() {
         mutableState.update { it.copy(autoConnect = on) }
         if (state.value.model.cfmoto && savedCfmotoSsid().isNotBlank()) {
             // 开：登记建议网络，之后由系统负责自动加入；关：撤回建议，回到手动/请求式连接。
-            syncCfmotoSuggestion()
+            clearOldSuggestions()
             refreshCfmoto()
-            if (on) startWifiWatch() else stopWifiWatch()
+            startWifiWatch()
         }
         record(if (on) "自动连接投屏：开（Wi-Fi 改为系统建议网络，进入范围自动加入）"
         else "自动连接投屏：关（Wi-Fi 退回普通连接方式）")
@@ -695,8 +675,7 @@ class ProjectionService : Service() {
             return
         }
         val ssid = savedCfmotoSsid()
-        applySuggestion(ssid, savedCfmotoPassword())
-        record("自动投屏：等系统加入 " + ssid + "，最多 90 秒")
+        record("自动投屏：正在连接 " + ssid + "，最多等 90 秒")
         startForegroundPoll(ssid)
     }
 
@@ -1341,6 +1320,11 @@ class ProjectionService : Service() {
                 }
                 surfaceDecoder.feed(bytes, key, sps, pps, lastPts, width, height)
                 feedInstrument(bytes, key)
+                // 真正出画面说明这轮重连成功，重连预算重新给满，别让抖动把计数累到不再重连。
+                if (cfmotoRetry > 0) {
+                    cfmotoRetry = 0
+                    cfmotoRetrySince = 0L
+                }
                 if (!projectedOnce) {
                     projectedOnce = true
                     dispatch { markProjected() }

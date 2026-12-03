@@ -346,7 +346,8 @@ class MainActivity : ComponentActivity() {
                         when (visiblePage) {
                             Page.HOME -> {
                                 if (service == null) Text("正在启动投屏服务…")
-                                else Home(service, state, { showOutput(Page.HOME) }, { page = Page.FULLSCREEN }, visiblePage == page)
+                                else Home(service, state, { showOutput(Page.HOME) }, { page = Page.FULLSCREEN }, visiblePage == page,
+                                    openAbout = { page = Page.ABOUT })
                             }
                             Page.OUTPUT -> if (service != null) Output(service, state)
                             Page.SETTINGS -> {
@@ -561,7 +562,39 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun Home(
         service: ProjectionService, state: ProjectionState, showOutput: () -> Unit, fullScreen: () -> Unit, showLiveSurface: Boolean,
+        openAbout: () -> Unit,
     ) {
+        var updatePromptClosed by remember { mutableStateOf(false) }
+        val pendingUpdate = updateInfo?.takeIf { info ->
+            !updatePromptClosed && info.versionCode > getSharedPreferences("update", MODE_PRIVATE).getInt("skip_version", 0)
+        }
+        if (pendingUpdate != null) {
+            AlertDialog(
+                onDismissRequest = { updatePromptClosed = true },
+                title = { Text("发现新版本 " + pendingUpdate.versionName) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("当前 " + AppUpdater.current() + " · 来源 " + pendingUpdate.channel,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(if (pendingUpdate.notes.isBlank()) "点「查看更新」可下载并安装。" else pendingUpdate.notes.take(160))
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        updatePromptClosed = true
+                        openAbout()
+                    }) { Text("查看更新") }
+                },
+                dismissButton = {
+                    TextButton(onClick = {
+                        getSharedPreferences("update", MODE_PRIVATE).edit()
+                            .putInt("skip_version", pendingUpdate.versionCode).apply()
+                        updatePromptClosed = true
+                    }) { Text("跳过本次") }
+                },
+            )
+        }
         Group("画面") {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
