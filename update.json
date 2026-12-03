@@ -1,8 +1,8 @@
 {
-  "versionCode": 68,
-  "versionName": "1.0.67",
-  "apk": "https://github.com/Judy566/CarWithin/releases/download/v1.0.67/CarWithin-1.0.67-release.apk",
-  "sha256": "d533439bd46fe37875340fc867c3c27e5c0e00273c5d7e4b76c537bac7d54d3a",
-  "notes": "首页与设置页 UI 统一（每行图标+单行标题+单行副标题+右侧单控件），设置页删重复行、入口改名；车把连击判断恢复连续滑块并换新样式；自动连接投屏改用系统建议网络，开启登记/关闭撤回，SSID 被隐藏也能识别；回到前台检查一次，未连上轮询 2 秒/最多 90 秒；手动停止后热点不断开不再自动启动",
+  "versionCode": 69,
+  "versionName": "1.0.68",
+  "apk": "https://github.com/Judy566/CarWithin/releases/download/v1.0.68/CarWithin-1.0.68-release.apk",
+  "sha256": "3071cf23980a6ea723e34a44ad8be176b236b014ec3bf7cb81e1e8238b81bdd2",
+  "notes": "发送端检测修复：只有真检测不到发送端才提示安装；小米 CarWith 已装时只提示进「CarLife → 无线连接」并给「打开 CarWith」入口；端口探测扩到 7240/8240/9240/9241/9340，任一通即算就绪；回到前台自动重算发送端，装完组件提示自动消失",
   "force": false
 }
