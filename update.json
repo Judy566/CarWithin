@@ -1,8 +1,8 @@
 {
-  "versionCode": 72,
-  "versionName": "1.0.71",
-  "apk": "https://github.com/Judy566/CarWithin/releases/download/v1.0.71/CarWithin-1.0.71-release.apk",
-  "sha256": "f25efb15056ca5d5796c02ba8f2d4846660ae6dfcce490bc9ab92a014d57269f",
-  "notes": "首页新增「发现新版本」弹窗：可点「跳过本次」记住本版本不再弹，也可点「查看更新」直接跳「关于」页下载安装；Wi-Fi 状态改为常驻监听，手机关开 Wi-Fi、热点上下线后首页连接状态会立即刷新，不再需要手动点「刷新网络状态」",
+  "versionCode": 76,
+  "versionName": "1.0.75",
+  "apk": "https://github.com/Judy566/CarWithin/releases/download/v1.0.75/CarWithin-1.0.75-release.apk",
+  "sha256": "fc5bf10ce06c3b5d41d1168e1a7c42316a85b5c212b7bac2bb9b39937b94cada",
+  "notes": "权限申请前置：扫码连接、首页启动投屏、手动连接都会先申请权限，缺权限时不再静默失败；适配 Android 17（API 37）改用 ACCESS_LOCAL_NETWORK；授权后自动接着连车机 Wi-Fi 并投屏",
   "force": false
 }
