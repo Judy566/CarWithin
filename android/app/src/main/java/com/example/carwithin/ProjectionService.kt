@@ -69,6 +69,8 @@ internal data class ProjectionState(
     val permissionAlert: Int = 0,
     /** 上次启动投屏卡在“还没连上车机 Wi-Fi”：授权并连上后要接着把这单投出去。 */
     val pendingWifiStart: Boolean = false,
+    /** 投屏时是否由本 App 接管 CarLife 音频并放到手机/蓝牙；默认关闭，打开后才有声音。 */
+    val soundOnPhone: Boolean = false,
     val logs: List<String> = emptyList(),
 )
 
@@ -140,14 +142,18 @@ class ProjectionService : Service() {
         val savedModel = InstrumentModel.entries.find { it.name == savedName }?.takeIf { it.cfmoto }
             ?: InstrumentModel.CFMOTO_FIVE
         if (savedName != savedModel.name) settings.edit().putString("model", savedModel.name).apply()
+        // 仪表断电自动停止：默认 15 秒无报文判定熄火/断电，0 = 关闭
+        CfmotoConnection.setIdleStopSeconds(savedIdleStopSeconds())
         mutableState.update {
             it.copy(fps = settings.getInt("fps", 0).takeIf { fps -> fps in listOf(0, 20, 25, 30) } ?: 0,
                 bitrateLevel = settings.getInt("bitrate_level", 0),
                 model = savedModel,
                 autoConnect = settings.getBoolean("auto_connect", false),
+                soundOnPhone = settings.getBoolean("sound_on_phone", false),
                 cfmotoProjected = settings.getBoolean("cfmoto_projected", false))
         }
         refreshSender()
+        if (state.value.soundOnPhone) audioPlayer.start()
         if (state.value.model.cfmoto) {
             refreshCfmoto()
             clearOldSuggestions()
@@ -439,6 +445,7 @@ class ProjectionService : Service() {
                 runCatching { getSystemService(ConnectivityManager::class.java)?.bindProcessToNetwork(null) }
                 mutableState.update { it.copy(cfmotoBridged = false) }
                 record("车机热点连接已断开，可再点「连接车机 Wi-Fi」")
+                stopForBikeWifi()
                 refreshCfmoto()
             }
 
@@ -550,6 +557,7 @@ class ProjectionService : Service() {
                 runCatching { getSystemService(ConnectivityManager::class.java)?.bindProcessToNetwork(null) }
                 mutableState.update { it.copy(cfmotoBridged = false) }
                 record("车机热点已断开")
+                stopForBikeWifi()
                 refreshCfmoto()
             }
         }
@@ -639,6 +647,18 @@ class ProjectionService : Service() {
     }
 
     /** 手动画布尺寸：0 表示不设置，按「其它 PXC」自动档推导。 */
+    /** 默认关闭：熄火/断电本来就先由“热点断开”兜住，静默判定只留给仪表休眠这种边缘情况。 */
+    internal fun savedIdleStopSeconds(): Int =
+        settings.getInt("idle_stop_seconds", 0).takeIf { it in listOf(0, 15, 30, 60) } ?: 0
+
+    /** 仪表断电自动停止投屏的等待秒数，0 表示关闭。 */
+    internal fun setIdleStopSeconds(seconds: Int) {
+        if (seconds !in listOf(0, 15, 30, 60)) return
+        settings.edit().putInt("idle_stop_seconds", seconds).apply()
+        CfmotoConnection.setIdleStopSeconds(seconds)
+        record(if (seconds == 0) "仪表断电自动停止：已关闭" else "仪表断电自动停止：" + seconds + " 秒无报文即停")
+    }
+
     internal fun savedCanvasWidth(): Int = settings.getInt("cfmoto_canvas_w", 0)
 
     internal fun savedCanvasHeight(): Int = settings.getInt("cfmoto_canvas_h", 0)
@@ -660,6 +680,15 @@ class ProjectionService : Service() {
     }
 
     private var foregroundPoll: Runnable? = null
+    /** CarLife 音频本地播放器：把 MEDIA/TTS 的 PCM 从手机或已连蓝牙放出来。 */
+    private val audioPlayer by lazy { CarAudioPlayer(this) { message -> record(message) } }
+
+    internal fun setSoundOnPhone(on: Boolean) {
+        settings.edit().putBoolean("sound_on_phone", on).apply()
+        mutableState.update { it.copy(soundOnPhone = on) }
+        if (on) audioPlayer.start() else audioPlayer.stop()
+        record(if (on) "声音：通过手机发声（接管 CarLife 音频）" else "声音：不接管 CarLife 音频")
+    }
 
     internal fun setAutoConnect(on: Boolean) {
         settings.edit().putBoolean("auto_connect", on).apply()
@@ -1007,6 +1036,7 @@ class ProjectionService : Service() {
 
     /** 首页主按钮：用户手动停止投屏，同样要上锁，热点断开重连前不再自动启动。 */
     internal fun stopCarLife() {
+        audioPlayer.stop()
         manualStop = true
         pendingRetry = false
         autoOutput = false
@@ -1097,7 +1127,7 @@ class ProjectionService : Service() {
             onFinished = {
                 main.post {
                     if (output === session) {
-                        stopOutput(failed ?: "仪表投屏会话已结束")
+                        stopOutput(failed ?: "仪表投屏会话已结束", keepAudio = true)
                         retryCfmoto(testPattern, failed)
                     }
                 }
@@ -1113,6 +1143,7 @@ class ProjectionService : Service() {
             pendingWifiStart = false,
             output = if (testPattern) "正在发送动态测试图" else "等待 CarLife 画面",
         ) }
+        if (state.value.soundOnPhone) audioPlayer.start()
         sender.execute { session.run() }
     }
 
@@ -1150,6 +1181,8 @@ class ProjectionService : Service() {
     /** 春风会话失败后自动重连：退避对齐 iOS 的 1.5 / 3 / 5 秒，并像 iOS 一样最长追 3 分钟。 */
     private fun retryCfmoto(testPattern: Boolean, failed: String?) {
         if (!state.value.model.cfmoto || manualStop) return
+        // 仪表已断电 / 没连上：不再自动重连，避免“熄火了还在一直重试”。
+        if (failed?.contains("已停止投屏") == true) return
         val now = android.os.SystemClock.elapsedRealtime()
         if (cfmotoRetry == 0) cfmotoRetrySince = now
         if (now - cfmotoRetrySince > 180_000L) return
@@ -1165,7 +1198,9 @@ class ProjectionService : Service() {
         }, delay)
     }
 
-    private fun stopOutput(message: String = "投屏已停止") {
+    /** keepAudio = true 用于自动重连：只停会话，不释放音轨，避免每 5 秒重建一次造成静音和咔哒。 */
+    private fun stopOutput(message: String = "投屏已停止", keepAudio: Boolean = false) {
+        if (!keepAudio) audioPlayer.stop()
         val session = output ?: return
         output = null
         previewWaitToken++
@@ -1204,6 +1239,23 @@ class ProjectionService : Service() {
         DiagnosticLog.append(this, message)
         if (NOISE.any { message.startsWith(it) }) return
         mutableState.update { it.copy(logs = (listOf(message) + it.logs).take(24)) }
+    }
+
+    /**
+     * 车机热点断开等同熄火断电：立刻停投屏，别让会话挂在已经不存在的网段上假装还在投。
+     * 不置 manualStop，热点回来后（自动投屏开着）还能自己恢复。
+     */
+    private fun stopForBikeWifi() {
+        if (output == null && source == null && !state.value.carLifeRunning) return
+        pendingRetry = false
+        audioPlayer.stop()
+        mutableState.update { it.copy(pendingWifiStart = false) }
+        // 整条收摊：先停仪表会话，再停 CarLife，最后撤前台通知，按钮才会回到「启动投屏」。
+        if (output != null) stopOutput("车机热点已断开，已停止投屏")
+        source?.let { finishSource(it, "车机热点已断开，已停止投屏") }
+        mutableState.update { it.copy(output = "车机热点已断开，已停止投屏") }
+        record("车机热点已断开，已停止投屏")
+        releaseForegroundIfIdle()
     }
 
     /** 每次开始连接前清一次日志，诊断页只看这一次的内容。 */
@@ -1331,6 +1383,67 @@ class ProjectionService : Service() {
             dispatch { mutableState.update { it.copy(width = width, height = height) } }
             onState("CarLife 已协商 " + width + "×" + height + " · " + fps + " FPS，等待画面")
             startHandlebar(this)
+        }
+
+        private var audioSeen = 0
+        private var mediaSeen = 0
+        private var mediaRate = 44_100
+        private var mediaChannels = 2
+
+        override fun onAudioFrame(kind: Int, pcm: ByteArray, timestampSec: Long) {
+            audioSeen++
+            // 手机先发一条 8 字节左右的 protobuf：{1:采样率, 2:声道, 3:位深}，不是音频数据。
+            if (kind == 0 && pcm.size <= 32) {
+                val spec = audioSpec(pcm)
+                if (spec != null) {
+                    mediaRate = spec[0]
+                    mediaChannels = spec[1]
+                    record("音频格式：" + mediaRate + "Hz/" + mediaChannels + "ch/" + spec[2] + "bit")
+                    return
+                }
+            }
+            if (!state.value.soundOnPhone) {
+                if (audioSeen == 2) record("音频接收：媒体在推流，但开关是关的")
+                return
+            }
+            // 自愈补启动：只在用户没主动停过时补，避免停会话瞬间被重新拉起一次
+            if (!audioPlayer.isEnabled()) audioPlayer.trySelfStart()
+            mediaSeen = 1
+            if (kind == 0) audioPlayer.feed(0, pcm, mediaRate, mediaChannels, timestampSec)
+            else audioPlayer.feed(1, pcm, 16_000, 1, timestampSec)
+        }
+
+        /** 解析 {1:采样率 varint, 2:声道 varint, 3:位深 varint} 的格式包；不是这种就返回 null。 */
+        private fun audioSpec(pcm: ByteArray): IntArray? {
+            var i = 0
+            val out = IntArray(3)
+            var field = 0
+            while (i < pcm.size) {
+                val tag = pcm[i].toInt() and 0xFF
+                i++
+                val id = tag ushr 3
+                if (tag and 7 != 0) return null
+                if (i >= pcm.size) return null
+                var value = 0
+                var shift = 0
+                var done = false
+                while (i < pcm.size && shift < 28) {
+                    val b = pcm[i].toInt() and 0xFF
+                    i++
+                    value = value or ((b and 0x7F) shl shift)
+                    shift += 7
+                    if (b and 0x80 == 0) {
+                        done = true
+                        break
+                    }
+                }
+                if (!done) return null
+                if (id in 1..3) out[id - 1] = value
+                field++
+            }
+            if (field < 3) return null
+            if (out[0] !in 8_000..96_000 || out[1] !in 1..2 || out[2] != 16) return null
+            return out
         }
 
         @Synchronized

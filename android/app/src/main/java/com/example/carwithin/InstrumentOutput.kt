@@ -7,17 +7,22 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 
-internal enum class InstrumentModel(val title: String, val profile: StreamProfile) {
+internal enum class InstrumentModel(val title: String, val profile: StreamProfile, val note: String = "") {
     NINEBOT_FIVE("九号 5 寸", StreamProfile.defaults()),
     NINEBOT_SEVEN("九号 7 寸（实验）", StreamProfile.sevenInch()),
     TAILING("台铃 4.3 寸", StreamProfile.tailing43()),
     ZEEHO("极核 6.2 寸", StreamProfile.zeeho62()),
     NINEBOT_JPEG("九号 4.3 寸（实验）", StreamProfile.jpeg43()),
-    CFMOTO_FIVE("春风 5 寸", StreamProfile.cfmoto5()),
-    CFMOTO_SIX("春风 6.2 寸", StreamProfile.cfmoto62()),
-    OTHER_PXC("其它 PXC 车型（自动）", StreamProfile.pxcAuto());
+    /** 常量名保持 CFMOTO_FIVE：存档里按 name 存机型，改名会让老用户读不回来。 */
+    CFMOTO_FIVE("春风 5 寸 · 800×386", StreamProfile.cfmoto5(), "新 5 寸面板 · 500SR · 25fps"),
+    CFMOTO_FIVE_480("春风 5 寸 · 800×480", StreamProfile.cfmoto480(), "5 寸老面板 · 800MT · 700MT · 25fps"),
+    CFMOTO_FIVE_400("春风 5 寸 · 800×400", StreamProfile.cfmoto400(), "675SR-R · MotoPlay · 实机协商值"),
+    CFMOTO_SIX("春风 6.2 寸 · 1024×516", StreamProfile.cfmoto62(), "新 6.2 寸面板 · 30fps · 4.5M"),
+    CFMOTO_SIX_480("春风 6.2 寸 · 1024×480", StreamProfile.cfmoto6Old(), "老 6.2 寸面板 · 25fps · 3M"),
+    OTHER_PXC("其它 PXC 车型（自动）", StreamProfile.pxcAuto(), "跟随仪表上报，默认");
 
-    val cfmoto get() = this == CFMOTO_FIVE || this == CFMOTO_SIX || this == OTHER_PXC
+    val cfmoto get() = this == CFMOTO_FIVE || this == CFMOTO_FIVE_480 || this == CFMOTO_FIVE_400
+        || this == CFMOTO_SIX || this == CFMOTO_SIX_480 || this == OTHER_PXC
 
     /** 是否跟随仪表自动定尺寸/帧率/码率（只有“其它 PXC”开启）。 */
     val autoProfile get() = this == OTHER_PXC
@@ -26,7 +31,7 @@ internal enum class InstrumentModel(val title: String, val profile: StreamProfil
         NINEBOT_SEVEN -> name?.matches(Regex("DIRECT-[A-Za-z0-9]{8}")) == true
         TAILING -> DeviceCatalog.tailingCandidate(name)
         ZEEHO -> DeviceCatalog.zeehoCandidate(name)
-        CFMOTO_FIVE, CFMOTO_SIX, OTHER_PXC -> false
+        CFMOTO_FIVE, CFMOTO_FIVE_480, CFMOTO_FIVE_400, CFMOTO_SIX, CFMOTO_SIX_480, OTHER_PXC -> false
         else -> DeviceCatalog.ninebotCandidate(name)
     }
 }

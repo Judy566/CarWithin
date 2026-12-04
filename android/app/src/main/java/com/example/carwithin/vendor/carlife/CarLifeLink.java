@@ -137,6 +137,9 @@ public final class CarLifeLink {
         /** 一帧 H.264（Annex-B，已解密）。 */
         void onVideoFrame(byte[] data, long timestampSec);
 
+        /** 音频：kind 0 = MEDIA 媒体音，1 = TTS 播报；pcm 为已解密的原始负载。 */
+        void onAudioFrame(int kind, byte[] pcm, long timestampSec);
+
         /** 会话结束（正常停止或出错）。 */
         void onClosed(String reason);
     }
@@ -199,6 +202,8 @@ public final class CarLifeLink {
     private int cmdLogCount;
     private final AtomicLong videoBytes = new AtomicLong();
     private final AtomicLong videoFrames = new AtomicLong();
+    private final AtomicLong audioFrames = new AtomicLong();
+    private final AtomicLong audioBytes = new AtomicLong();
 
     public CarLifeLink(Callback callback, int width, int height, int fps) {
         this(callback, width, height, fps, MODE_OPPO, null);
@@ -495,11 +500,28 @@ public final class CarLifeLink {
                 callback.onVideoFrame(body, f.timestamp);
                 break;
             }
-            case MEDIA:
-            case TTS:
+            case MEDIA: {
+                byte[] body = f.body;
+                if (encryptionOn && body.length > 0) {
+                    body = tryDecrypt(body, "MEDIA");
+                }
+                if (body.length > 1) {
+                    audioFrames.incrementAndGet();
+                    audioBytes.addAndGet(body.length);
+                    callback.onAudioFrame(0, body, f.timestamp);
+                }
+                break;
+            }
+            case TTS: {
+                if (f.body.length > 1) {
+                    audioFrames.incrementAndGet();
+                    audioBytes.addAndGet(f.body.length);
+                    callback.onAudioFrame(1, f.body, f.timestamp);
+                }
+                break;
+            }
             case VR:
             case DATA:
-                // 本应用不转发音频，只做统计与丢弃
                 break;
             default:
                 break;
@@ -568,9 +590,8 @@ public final class CarLifeLink {
                 break;
             }
             case MSG_MD_MODULE_STATUS: {
-                if (mode == MODE_PLAIN) {
-                    sendModuleControl(body);
-                }
+                d("模块状态：" + describeModules(body));
+                sendModuleControl(body);
                 break;
             }
             case MSG_MD_AUTHEN_RESPONSE: {
@@ -782,6 +803,37 @@ public final class CarLifeLink {
         }
     }
 
+    /** 把模块状态原样描述出来，用来判断音频模块开没开。 */
+    private String describeModules(byte[] status) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            List<Object> items = Proto.Reader.all(status).get(2);
+            if (items != null) {
+                for (Object item : items) {
+                    if (!(item instanceof byte[])) continue;
+                    Map<Integer, List<Object>> fields = Proto.Reader.all((byte[]) item);
+                    List<Object> id = fields.get(1);
+                    List<Object> st = fields.get(2);
+                    if (id == null || st == null || id.isEmpty() || st.isEmpty()) continue;
+                    if (sb.length() > 0) sb.append("、");
+                    sb.append(id.get(0)).append("=").append(st.get(0));
+                }
+            }
+        } catch (Exception e) {
+            return "解析失败：" + e;
+        }
+        return sb.length() == 0 ? "空" : sb.toString();
+    }
+
+    /** 音视频帧计数，供上层判断手机端到底有没有在推。 */
+    public long getAudioFrames() {
+        return audioFrames.get();
+    }
+
+    public long getAudioBytes() {
+        return audioBytes.get();
+    }
+
     /** 手机上报某模块关闭时，车机负责把它重新打开。 */
     private void sendModuleControl(byte[] status) {
         List<Integer> ids = new ArrayList<>();
@@ -843,7 +895,11 @@ public final class CarLifeLink {
     private void askContentEncryption() {
         try {
             Proto.Writer feature = new Proto.Writer().str(1, "CONTENT_ENCRYPTION").int32(2, 1);
-            Proto.Writer body = new Proto.Writer().int32(1, 1).message(2, feature.toByteArray());
+            // 声明音频由车机（本 App）接收，手机端才会把 PCM 推到 MEDIA/TTS 通道。
+            Proto.Writer audio = new Proto.Writer().str(1, "AUDIO_TRANSMISSION_MODE").int32(2, 0);
+            Proto.Writer body = new Proto.Writer().int32(1, 2)
+                    .message(2, feature.toByteArray())
+                    .message(2, audio.toByteArray());
             sendCmd(MSG_FEATURES, body.toByteArray());
             state("已声明内容加密能力");
         } catch (IOException e) {

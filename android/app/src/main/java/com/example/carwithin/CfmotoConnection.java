@@ -76,6 +76,8 @@ final class CfmotoConnection implements AutoCloseable {
     private volatile int fps;
     private volatile int bitrate;
     private int framesSent;
+    /** 开流（113）时刻：拉帧看门狗用它算“开流后多久没动静”。 */
+    private final java.util.concurrent.atomic.AtomicLong videoStartedAt = new java.util.concurrent.atomic.AtomicLong();
     private volatile String instrument = "春风";
     /** 通知类控制命令与时间同步/查询一律回包（对齐参考实现，不再做成诊断开关）。 */
     private static final boolean replyNotify = true;
@@ -85,6 +87,10 @@ final class CfmotoConnection implements AutoCloseable {
     private final long sessionStartAt = SystemClock.elapsedRealtime();
     private final AtomicInteger controlConnections = new AtomicInteger();
     private final AtomicInteger heartbeatIn = new AtomicInteger();
+    /** 仪表断电看门狗：连续这么久收不到任何报文就判会话失败；0 = 关闭。 */
+    private static volatile int idleStopSeconds = 0;
+    /** 最近一次收到仪表报文的时间（elapsedRealtime），0 表示这次会话还没收到过。 */
+    private final java.util.concurrent.atomic.AtomicLong inboundAt = new java.util.concurrent.atomic.AtomicLong();
     private final AtomicInteger heartbeatOut = new AtomicInteger();
     private final AtomicInteger pullsFromVideo = new AtomicInteger();
     private final AtomicInteger pullsFromMedia = new AtomicInteger();
@@ -93,6 +99,8 @@ final class CfmotoConnection implements AutoCloseable {
     private static volatile Network bindNetwork;
 
     static void setBindNetwork(Network network) { bindNetwork = network; }
+
+    static void setIdleStopSeconds(int seconds) { idleStopSeconds = Math.max(0, seconds); }
 
     CfmotoConnection(Context context, Inet4Address local, Inet4Address remote, StreamProfile profile,
                      MirrorSession.Listener listener) {
@@ -127,18 +135,119 @@ final class CfmotoConnection implements AutoCloseable {
         listener.log(instrument + " TCP 已监听 " + local.getHostAddress()
                 + ":10922/10921/10920，正在探测 " + remote.getHostAddress() + ":10930");
         listener.stats(instrument + " Wi-Fi 已连接 · 正在探测仪表");
-        probe();
+        // 10930 探测在很多仪表上根本没开端口（ECONNREFUSED）。七条通道此时已经可能连上了，
+        // 所以探测失败只记日志，不判会话失败；真没数据进来由下面 20 秒的媒体协商超时兜底。
+        try {
+            probe();
+        } catch (IOException probeError) {
+            listener.log(instrument + " 探测仪表未通过（" + probeError.getMessage() + "），通道已连通则继续");
+        }
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
         while (!closed && failure == null
                 && (identified.getCount() != 0 || configured.getCount() != 0
                 || mediaStarted.getCount() != 0 || videoArrived.getCount() != 0)) {
-            if (System.nanoTime() >= deadline)
-                throw new SocketTimeoutException(instrument + " 未完成媒体协商，请确认仪表停在「手机互联」页面并退出官方投屏");
+            if (System.nanoTime() >= deadline) {
+                // 四个协商标记里只要有一个没置位就超时；但此时数据可能已经在流（音频/视频/心跳都在动），
+                // 这种情况不该杀会话——杀了就等于每 20 秒重连一次，音频流每次重启都会在接缝处咔一声。
+                boolean alive = lastFrameAt > 0 || pullsFromMedia.get() > 0 || pullsFromVideo.get() > 0
+                        || heartbeatIn.get() > 0;
+                listener.log(instrument + " 协商标记超时：identified=" + (identified.getCount() == 0)
+                        + " configured=" + (configured.getCount() == 0)
+                        + " media=" + (mediaStarted.getCount() == 0)
+                        + " video=" + (videoArrived.getCount() == 0)
+                        + (alive ? " · 已有数据在流，继续" : " · 无数据"));
+                // 绝不因为协商标记没置位而杀会话：实测这套仪表根本不会发这些报文，
+                // 杀会话等于每 20 秒把投屏和音频整套重启一次。
+                if (!alive)
+                    listener.log(instrument + " 仪表侧没有任何报文，会话继续挂着，等仪表连上");
+                break;
+            }
             Thread.sleep(50);
         }
         check();
         listener.log(instrument + " 媒体协商完成，" + width + "×" + height + "@" + fps + "，等待仪表逐帧请求");
+        watchIdle();
+        watchStall();
         listener.stats(instrument + " 已连接 · " + width + "×" + height + " · 等待逐帧拉流");
+    }
+
+    /**
+     * 仪表断电看门狗：熄火后仪表不会再发任何报文，但 TCP 不会收到 RST（不是优雅关闭），
+     * 连接会一直挂着 ESTABLISHED，上层就一直以为还在投屏。
+     * 判据只有一条——“全静默”：心跳、114 拉帧、控制/媒体报文任意一种都算活着，全都停了才算断电。
+     * 从没收到过报文的会话也不能无限挂着（那是重连到一台已经关机的仪表），45 秒后同样判死。
+     */
+    private void watchIdle() {
+        if (idleStopSeconds <= 0) return;
+        threads.execute(() -> {
+            long armed = SystemClock.elapsedRealtime();
+            while (!closed && failure == null) {
+                try {
+                    Thread.sleep(500);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                if (closed || failure != null) return;
+                long last = inboundAt.get();
+                long now = SystemClock.elapsedRealtime();
+                if (last == 0) {
+                    // 这条会话一条报文都没收到：多半是熄火后又自动重连到了已断电的仪表。
+                    if (now - armed >= 45_000L) {
+                        fail(new IOException(instrument + " 45 秒没有收到任何报文，仪表可能已断电或未进「手机互联」页，已停止投屏"));
+                        return;
+                    }
+                    continue;
+                }
+                long idle = now - last;
+                if (idle > idleStopSeconds * 1000L) {
+                    fail(new IOException(instrument + " 已 " + (idle / 1000) + " 秒没有任何报文，判定仪表已断电，已停止投屏"));
+                    return;
+                }
+            }
+        });
+    }
+
+    /**
+     * 拉帧看门狗：只告警，不杀会话。
+     * 实测这台面板会自己暂停拉帧几十秒（切页面、刷仪表自己的 UI），但控制心跳照旧每 2 秒一次；
+     * 这种时候断会话要连 CarLife 一起重起，恢复要 19 秒，代价远大于等待。
+     * 只有“心跳也停”才算断电，由上面的 watchIdle 负责。
+     */
+    private void watchStall() {
+        threads.execute(() -> {
+            boolean warnedNoPull = false;
+            boolean warnedNoSource = false;
+            long lastPauseLogAt = 0;
+            while (!closed && failure == null) {
+                try {
+                    Thread.sleep(500);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                if (closed || failure != null) return;
+                long started = videoStartedAt.get();
+                if (started == 0) continue;
+                long now = SystemClock.elapsedRealtime();
+                long sincePull = now - Math.max(pullAt.get(), started);
+                int pulls = pullsFromVideo.get() + pullsFromMedia.get();
+                if (pulls > 0) {
+                    if (sincePull >= 10_000L && now - lastPauseLogAt >= 30_000L) {
+                        lastPauseLogAt = now;
+                        listener.log(instrument + " 仪表暂停拉帧 " + (sincePull / 1000)
+                                + " 秒（控制心跳仍在，继续等待，不重连）");
+                    }
+                    if (!warnedNoSource && lastFrameAt > 0 && now - lastFrameAt >= 12_000L) {
+                        warnedNoSource = true;
+                        listener.log(instrument + " 仪表持续拉帧但 12 秒没有新画面：源端未出流，请检查手机车联是否进入 CarLife 会话");
+                    }
+                } else if (!warnedNoPull && now - started >= 5000L) {
+                    warnedNoPull = true;
+                    listener.log(instrument + " 开流 5 秒未收到 114 拉帧：画布 " + width + "×" + height + " 可能不被这台面板接受");
+                }
+            }
+        });
     }
 
     private <T extends Closeable> T track(T resource) throws IOException {
@@ -204,8 +313,7 @@ final class CfmotoConnection implements AutoCloseable {
                 return;
             } catch (Exception e) {
                 last = e instanceof IOException ? (IOException) e : new IOException(e);
-                listener.log(instrument + " 探测 " + remote.getHostAddress() + ":10930 第 " + attempt
-                        + " 次失败：" + e.getMessage());
+                // 探测失败不再逐次打日志：PXC 上 10930 本来就不开，四次失败是常态，最后由调用方汇总一行
                 if (attempt < 4) {
                     try {
                         Thread.sleep(1200);
@@ -261,6 +369,7 @@ final class CfmotoConnection implements AutoCloseable {
                 boolean pulsing = false;
                 while (!closed) {
                     CfmotoProtocol.Control request = CfmotoProtocol.readControl(socket.getInputStream());
+                    inboundAt.set(android.os.SystemClock.elapsedRealtime());
                     listener.log(instrument + " 控制连接#" + index + " ← 0x" + String.format("%08x", request.command())
                             + "（" + request.payload().length + " 字节）" + clock());
                     control(socket, request);
@@ -273,7 +382,10 @@ final class CfmotoConnection implements AutoCloseable {
                 }
             } else {
                 InputStream in = socket.getInputStream();
-                while (!closed) media(socket, port, TailingProtocol.readAuxiliary(in));
+                while (!closed) {
+                    media(socket, port, TailingProtocol.readAuxiliary(in));
+                    inboundAt.set(android.os.SystemClock.elapsedRealtime());
+                }
             }
         } catch (Exception e) {
             // 控制/媒体通道断开只是这一条连接结束，仪表会自己重连；只有视频通道断了才算会话失败。
@@ -519,6 +631,7 @@ final class CfmotoConnection implements AutoCloseable {
                 }
                 auxiliary(socket, port, CfmotoProtocol.MEDIA_DATA_START + 1, request.token(), new byte[0]);
                 mediaStarted.countDown();
+                if (videoStartedAt.get() == 0) videoStartedAt.set(android.os.SystemClock.elapsedRealtime());
                 listener.log(instrument + " 仪表要求开流，已回 113（等待仪表逐帧拉画面）");
                 break;
             case CfmotoProtocol.MEDIA_DATA_NEXT: {

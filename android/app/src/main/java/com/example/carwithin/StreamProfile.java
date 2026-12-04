@@ -39,11 +39,17 @@ public record StreamProfile(int width, int height, int fps, int bitrate, int rot
     /** 春风 6.2 寸原生 1024×515，按 1024×516 编码。车联画布是 1024×576，
      *  横向宽度本来就一致，改 STRETCH 只做纵向压缩（576→516，约 10%）即可不裁不丢内容。 */
     public static StreamProfile cfmoto62(){return new StreamProfile(1024,516,30,4500000,0,Scale.STRETCH,Codec.H264,80,Transport.CFMOTO_TCP);}
+    /** 春风 5 寸老面板（含 800MT / 700MT 与 EasyConn 族）：原生 800×480，25 FPS / 2.5 Mbit/s。 */
+    public static StreamProfile cfmoto480(){return new StreamProfile(800,480,25,2500000,0,Scale.STRETCH,Codec.H264,80,Transport.CFMOTO_TCP);}
+    /** 春风 5 寸 675SR-R / MotoPlay：实机协商下来是 800×400，25 FPS / 2.5 Mbit/s。 */
+    public static StreamProfile cfmoto400(){return new StreamProfile(800,400,25,2500000,0,Scale.STRETCH,Codec.H264,80,Transport.CFMOTO_TCP);}
+    /** 春风 6.2 寸老面板：原生 1024×480，25 FPS / 3 Mbit/s。 */
+    public static StreamProfile cfmoto6Old(){return new StreamProfile(1024,480,25,3000000,0,Scale.STRETCH,Codec.H264,80,Transport.CFMOTO_TCP);}
     /** 其它 PXC 车型：尺寸、帧率、码率都等仪表在媒体配置里报，0 表示“自动”，仅作握手前的占位值。 */
     public static StreamProfile pxcAuto(){return new StreamProfile(1024,600,0,0,0,Scale.STRETCH,Codec.H264,80,Transport.CFMOTO_TCP);}
     /** 其它 PXC 车型手动画布：宽高由用户填，帧率/码率仍跟仪表；manualSize=true 表示编码尺寸也要按它来。 */
     public static StreamProfile pxcManual(int width,int height){return new StreamProfile(width,height,0,0,0,Scale.STRETCH,Codec.H264,80,Transport.CFMOTO_TCP,true);}
-    public String label(){return transport==Transport.CFMOTO_TCP?(width==800?"春风 5 寸 H.264 / PXC":"春风 6.2 寸 H.264 / PXC"):transport==Transport.ZEEHO_TCP?"极核 6.2 寸 H.264 / TCP":transport==Transport.TAILING_TCP?"台铃 4.3 寸 JPEG / TCP":codec==Codec.JPEG?"九号 4.3 寸 JPEG（测试）":transport==Transport.KCP?"九号 7 寸 H.264 / KCP（实验）":"九号 H.264";}
+    public String label(){return transport==Transport.CFMOTO_TCP?"春风 "+width+"×"+height+" H.264 / PXC":transport==Transport.ZEEHO_TCP?"极核 6.2 寸 H.264 / TCP":transport==Transport.TAILING_TCP?"台铃 4.3 寸 JPEG / TCP":codec==Codec.JPEG?"九号 4.3 寸 JPEG（测试）":transport==Transport.KCP?"九号 7 寸 H.264 / KCP（实验）":"九号 H.264";}
     public String encode(){return width+","+height+","+fps+","+bitrate+","+rotation+","+scale.ordinal()+","+codec.ordinal()+","+jpegQuality+","+transport.ordinal();}
     public static StreamProfile decode(String text) {
         String[] v=text.split(",");

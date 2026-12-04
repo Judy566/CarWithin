@@ -387,6 +387,62 @@ class MainActivity : ComponentActivity() {
                                             }
                                         }
                                     }
+                                    Rule()
+                                    var btHint by remember { mutableStateOf(false) }
+                                    Setting(
+                                        ImageVector.vectorResource(R.drawable.ic_volume_up), Indigo,
+                                        "声音通过手机发声",
+                                        if (state.soundOnPhone) "已开启 · 先投屏、稳定后再连蓝牙耳机" else "已关闭 · 投屏期间静音手机媒体",
+                                        trailing = {
+                                            Switch(checked = state.soundOnPhone, onCheckedChange = {
+                                                if (it) btHint = true else service?.setSoundOnPhone(false)
+                                            })
+                                        },
+                                    )
+                                    if (btHint) {
+                                        AlertDialog(
+                                            onDismissRequest = { btHint = false },
+                                            title = { Text("先用手机发声？") },
+                                            text = {
+                                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                    Text("建议到车辆设置中把音频传输通道切换为蓝牙通道，或者关闭互联通道，效果更好。如果实在找不到这些设置，再开启此功能；开启后可能会影响音质。")
+                                                    Text("另外，投屏启动时 CarWith 会重新占用蓝牙，已经连着的耳机会被断开。建议先把投屏启动起来，画面稳定之后再连蓝牙耳机。")
+                                                }
+                                            },
+                                            confirmButton = {
+                                                TextButton(onClick = {
+                                                    btHint = false
+                                                    service?.setSoundOnPhone(true)
+                                                }) { Text("确定开启") }
+                                            },
+                                            dismissButton = {
+                                                TextButton(onClick = { btHint = false }) { Text("取消") }
+                                            },
+                                        )
+                                    }
+                                    Rule()
+                                    var idleMenu by remember { mutableStateOf(false) }
+                                    Box {
+                                        Setting(
+                                            Icons.Outlined.Refresh, Indigo,
+                                            "仪表断电自动停止",
+                                            service?.savedIdleStopSeconds()?.let {
+                                                if (it == 0) "已关闭 · 断电后会一直显示投屏中"
+                                                else "无报文 " + it + " 秒后自动停止投屏"
+                                            } ?: "无报文 15 秒后自动停止投屏",
+                                        ) { idleMenu = true }
+                                        DropdownMenu(idleMenu, { idleMenu = false }) {
+                                            listOf(15, 30, 60, 0).forEach { seconds ->
+                                                DropdownMenuItem(
+                                                    text = { Text(if (seconds == 0) "关闭 · 不自动停止" else "$seconds 秒") },
+                                                    onClick = {
+                                                        service?.setIdleStopSeconds(seconds)
+                                                        idleMenu = false
+                                                    },
+                                                )
+                                            }
+                                        }
+                                    }
                                     if (state.model.autoProfile) {
                                         val owner = service
                                         var editCanvas by remember { mutableStateOf(false) }
@@ -776,7 +832,14 @@ class MainActivity : ComponentActivity() {
                     enabled = state.model.cfmoto || (!state.connected && !state.connecting)) { showModels = true }
                 DropdownMenu(showModels, { showModels = false }) {
                     InstrumentModel.entries.filter { it.cfmoto }.forEach { model ->
-                        DropdownMenuItem(text = { Text(model.title) }, onClick = {
+                        DropdownMenuItem(text = {
+                            Column {
+                                Text(model.title)
+                                if (model.note.isNotEmpty()) Text(model.note,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }, onClick = {
                             service.selectModel(model)
                             showModels = false
                         })
