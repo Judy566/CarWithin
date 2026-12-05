@@ -1,8 +1,8 @@
 {
-  "versionCode": 103,
-  "versionName": "1.1.2",
-  "apk": "https://github.com/Judy566/CarWithin/releases/download/v1.1.2/CarWithin-1.1.2-release.apk",
-  "sha256": "c13b19bad692b4d119577bdb58f18265defdb80bbc16c77becc6bc3d2ebf740d",
-  "notes": "熄火/热点断开整条收摊：停仪表会话+停 CarLife+撤通知，按钮回「启动投屏」；断电静默判定默认关闭；机型画布档位扩到 6 项（800×386/800×480/800×400/1024×516/1024×480/自动）；移除“3.5 秒没拉帧就重开”的误杀，改为纯告警",
+  "versionCode": 108,
+  "versionName": "1.1.7",
+  "apk": "https://github.com/Judy566/CarWithin/releases/download/v1.1.7/CarWithin-1.1.7-release.apk",
+  "sha256": "410999531a02c640ce545f457fe5ea3c7d476608ceb6b86b0dd0aa2d708f461e",
+  "notes": "首页「投屏中」下新增统计行：时长/帧数/平均帧率/平均码率，点开可看断供次数、峰值帧、关键帧、仪表拉帧；停投后保留为「上次投屏」。日志大幅瘦身：心跳 60 秒汇总、身份报文压成摘要、送帧与 114 降频、连接结束去重、会话结束合并一行，并加「会话#N」序号。码率去掉低档位，改按 宽×高×帧率×0.25 估算（1.2M–6M）。",
   "force": false
 }
