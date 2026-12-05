@@ -696,13 +696,60 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 val statusText = when {
+                    // 手机画面是本机解码出来的，早就有了；车机还要走热点关联和握手，所以分开说。
+                    state.outputRunning && !state.dashConnected && state.dashSlow ->
+                        "车机没连上：请确认已打开车机二维码界面"
+                    state.outputRunning && !state.dashConnected -> "正在等车机出画面…"
                     state.outputRunning -> "投屏中 · " + state.width + "×" + state.height
                     else -> state.source
                 }
                 Text(statusText, style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
+                var statsOpen by remember { mutableStateOf(false) }
+                if (state.statFrames > 0) {
+                    val clock = fun(seconds: Int): String =
+                        if (seconds >= 3600) "%d:%02d:%02d".format(seconds / 3600, seconds / 60 % 60, seconds % 60)
+                        else "%d:%02d".format(seconds / 60, seconds % 60)
+                    val smooth = state.statFps >= state.fps * 0.85f
+                    Text(
+                        (if (state.statLive) "" else "上次投屏 · ") + clock(state.statSeconds) + " · " +
+                            state.statFrames + " 帧 · " + "%.1f".format(state.statFps) + " fps · " +
+                            "%.1f".format(state.statMbps) + " Mbps",
+                        style = MaterialTheme.typography.bodySmall,
+                        // 帧率掉到目标 85% 以下说明仪表拉不快了（空口或解码跟不上），点开看细节。
+                        color = if (smooth || !state.statLive) MaterialTheme.colorScheme.onSurfaceVariant else Orange,
+                        modifier = Modifier.clickable { statsOpen = true },
+                    )
+                    if (statsOpen) {
+                        AlertDialog(
+                            onDismissRequest = { statsOpen = false },
+                            confirmButton = { TextButton({ statsOpen = false }) { Text("知道了") } },
+                            title = { Text(if (state.statLive) "本次投屏统计" else "上次投屏统计") },
+                            text = {
+                                Text(
+                                    "时长 " + clock(state.statSeconds) + " · 目标 " + state.fps + " fps\n" +
+                                        "已送 " + state.statFrames + " 帧 · 平均 " + "%.1f".format(state.statFps) +
+                                        " fps · 关键帧 " + state.statKeys + " 个\n" +
+                                        "平均码率 " + "%.1f".format(state.statMbps) + " Mbps · 峰值帧 " +
+                                        state.statPeakKiB + " KiB\n" +
+                                        "断供（间隔超 2 秒）" + state.statStalls + " 次 · 仪表拉帧 " +
+                                        state.statPulls + " 次\n\n" +
+                                        "注：这套协议是仪表逐帧拉取，我们只统计送到仪表的帧；" +
+                                        "真正的空口丢包和仪表解码丢帧只有车机自己有数。帧率明显低于目标，" +
+                                        "通常就是车机拉不动了。",
+                                )
+                            },
+                        )
+                    }
+                }
+                var noScanOpen by remember { mutableStateOf(false) }
                 Button(
                     onClick = {
+                        // 还没扫码存过车机 Wi‑Fi：直接拦住，不然会起一套 CarLife 却投不出仪表，界面还显示投屏中。
+                        if (!state.carLifeRunning && state.model.cfmoto && state.cfmotoSavedSsid.isNullOrBlank()) {
+                            noScanOpen = true
+                            return@Button
+                        }
                         if (state.carLifeRunning) {
                             service.stopCarLife()
                         } else if (!hasWifiPermission()) {
@@ -713,6 +760,19 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     shape = RoundedCornerShape(12.dp),
                 ) { Text(if (state.carLifeRunning) "停止投屏" else "启动投屏") }
+                if (noScanOpen) {
+                    AlertDialog(
+                        onDismissRequest = { noScanOpen = false },
+                        confirmButton = { TextButton({ noScanOpen = false }) { Text("知道了") } },
+                        title = { Text("还没扫码连接车机") },
+                        text = {
+                            Text(
+                                "当前还没有连接过车机。请先在「车机 Wi‑Fi」里扫码连接车机，再点「启动投屏」——" +
+                                    "不连车机的话，画面只会停在手机上，仪表是空的。",
+                            )
+                        },
+                    )
+                }
                 if (!state.senderInstalled) {
                     OutlinedButton(
                         onClick = { if (state.carWithInstalled) service.launchSender() else installCarLife() },
@@ -747,7 +807,7 @@ class MainActivity : ComponentActivity() {
                 val currentSsid = state.wifiSsid.orEmpty()
                 // 颜色与文案统一用服务算好的 connected：建议网络下 SSID 常被系统隐藏，不能靠名字比对。
                 val detail = when {
-                    savedSsid.isEmpty() -> "未记录 · 去设置页扫码"
+                    savedSsid.isEmpty() -> "未记录 · 点此扫码连接车机"
                     state.connected && currentSsid.isNotEmpty() -> "已连接 · " + currentSsid
                     state.connected -> state.wifiAddress?.let { "已连接 · 本机 " + it } ?: ("已连接 · " + savedSsid)
                     currentSsid.isEmpty() -> "未连接 · 车机 " + savedSsid
@@ -756,7 +816,35 @@ class MainActivity : ComponentActivity() {
                 Setting(
                     Icons.Outlined.Share, Blue, "车机 Wi-Fi", detail,
                     detailColor = if (state.connected) null else MaterialTheme.colorScheme.error,
+                    // 只有“未记录”时这一行可点：直接拉起扫码，省掉去设置页那一步；有记录/已连接保持不变。
+                    onClick = if (savedSsid.isEmpty()) {
+                        {
+                            if (hasWifiPermission()) openWifiScanner()
+                            else scanWifiPermission.launch(wifiPermissions())
+                        }
+                    } else null,
                 )
+                Rule()
+                var noNetOpen by remember { mutableStateOf(false) }
+                Setting(
+                    Icons.Outlined.Info, Orange, "手机没网？", "其它 App 断网的处理方法",
+                    onClick = { noNetOpen = true },
+                )
+                if (noNetOpen) {
+                    AlertDialog(
+                        onDismissRequest = { noNetOpen = false },
+                        confirmButton = { TextButton({ noNetOpen = false }) { Text("知道了") } },
+                        title = { Text("手机没网的处理方法") },
+                        text = {
+                            Text(
+                                "手机没网一般是你自己手动连接车机 Wi-Fi 导致的。\n\n" +
+                                    "1. 打开手机「设置 → Wi-Fi」，找到车机热点，先点断开连接，再点取消保存。\n\n" +
+                                    "2. 回到 CarWithin，首次扫码连接；之后直接点首页「启动投屏」，App 会自动连车机 Wi-Fi，" +
+                                    "这样不影响其它 App 使用手机流量。",
+                            )
+                        },
+                    )
+                }
                 if (state.cfmotoProjected) {
                     Rule()
                     Setting(
@@ -890,33 +978,6 @@ class MainActivity : ComponentActivity() {
                 }
             }
             if (state.model.cfmoto) {
-                Rule()
-                var bitrateMenu by remember { mutableStateOf(false) }
-                Box {
-                    Setting(
-                        ImageVector.vectorResource(R.drawable.ic_frame_speed), Indigo, "低码率模式",
-                        service.bitrateLabel(state.bitrateLevel) + " · " +
-                            when (state.bitrateLevel) {
-                                1 -> "2.5~3 Mbps"
-                                2 -> "1.8~2 Mbps"
-                                3 -> "1~1.2 Mbps"
-                                else -> "按仪表预设"
-                            },
-                    ) { bitrateMenu = true }
-                    DropdownMenu(bitrateMenu, { bitrateMenu = false }) {
-                        listOf(
-                            0 to "标准 · 按仪表预设",
-                            1 to "流畅 · 2.5~3 Mbps",
-                            2 to "省流 · 1.8~2 Mbps",
-                            3 to "极省 · 1~1.2 Mbps",
-                        ).forEach { (value, label) ->
-                            DropdownMenuItem(text = { Text(label) }, onClick = {
-                                service.selectBitrate(value)
-                                bitrateMenu = false
-                            })
-                        }
-                    }
-                }
                 Rule()
                 Setting(Icons.Outlined.Share, Indigo, "刷新网络状态",
                     state.wifiSsid ?: state.wifiAddress?.let { "已连接 · " + it } ?: "未加入热点") {

@@ -53,8 +53,6 @@ internal data class ProjectionState(
     val cfmotoTarget: String = "",
     val cfmotoSavedSsid: String? = null,
     val cfmotoBridged: Boolean = false,
-    /** 码率档位：0=标准（按仪表预设），1=流畅，2=省流，3=极省。 */
-    val bitrateLevel: Int = 0,
     val sender: String = "",
     val senderInstalled: Boolean = true,
     val carWithInstalled: Boolean = false,
@@ -71,10 +69,26 @@ internal data class ProjectionState(
     val pendingWifiStart: Boolean = false,
     /** 投屏时是否由本 App 接管 CarLife 音频并放到手机/蓝牙；默认关闭，打开后才有声音。 */
     val soundOnPhone: Boolean = false,
+    /** 仪表是否已经回连上来（10920 的 accept 成功）：用来区分“手机有画面”和“车机有画面”。 */
+    val dashConnected: Boolean = false,
+    /** 开流后 8 秒仍没等到仪表回连：首页提示检查仪表是否开机、是否在车机热点上。 */
+    val dashSlow: Boolean = false,
+    /** 本次投屏的统计（每秒刷新一次）：帧数/均帧率/均码率/断供/峰值帧/关键帧/仪表拉帧次数。 */
+    val statFrames: Int = 0,
+    val statSeconds: Int = 0,
+    val statFps: Float = 0f,
+    val statMbps: Float = 0f,
+    val statStalls: Int = 0,
+    val statKeys: Int = 0,
+    val statPeakKiB: Int = 0,
+    val statPulls: Int = 0,
+    /** 统计是否属于“正在投屏”；停投后保留上一次的数值，首页显示为“上次投屏”。 */
+    val statLive: Boolean = false,
     val logs: List<String> = emptyList(),
 )
 
 class ProjectionService : Service() {
+
     internal inner class LocalBinder : Binder() {
         val service get() = this@ProjectionService
     }
@@ -100,6 +114,29 @@ class ProjectionService : Service() {
     private var pendingModes: java.util.ArrayDeque<Int>? = null
     private var attemptInstrument = false
     private var attemptReconnect = false
+
+    /** 每秒把会话内部的帧统计搬到首页状态里；只读快照，不参与收发。 */
+    private val statsTick = object : Runnable {
+        override fun run() {
+            val live = output?.stats()
+            if (live != null) {
+                mutableState.update {
+                    it.copy(
+                        statLive = true,
+                        statFrames = live.frames,
+                        statSeconds = live.seconds,
+                        statFps = live.fps,
+                        statMbps = live.mbps,
+                        statStalls = live.stalls,
+                        statKeys = live.keys,
+                        statPeakKiB = live.peakKiB,
+                        statPulls = live.pulls,
+                    )
+                }
+            }
+            if (state.value.outputRunning) main.postDelayed(this, 1_000L)
+        }
+    }
 
     /**
      * 连 127.0.0.1 时临时解绑进程网络：投屏期间进程被绑到仪表热点，那个网络里没有回环路由，
@@ -146,7 +183,6 @@ class ProjectionService : Service() {
         CfmotoConnection.setIdleStopSeconds(savedIdleStopSeconds())
         mutableState.update {
             it.copy(fps = settings.getInt("fps", 0).takeIf { fps -> fps in listOf(0, 20, 25, 30) } ?: 0,
-                bitrateLevel = settings.getInt("bitrate_level", 0),
                 model = savedModel,
                 autoConnect = settings.getBoolean("auto_connect", false),
                 soundOnPhone = settings.getBoolean("sound_on_phone", false),
@@ -328,27 +364,6 @@ class ProjectionService : Service() {
         }
     }
 
-    internal fun selectBitrate(level: Int) {
-        val value = level.coerceIn(0, 3)
-        settings.edit().putInt("bitrate_level", value).apply()
-        mutableState.update { it.copy(bitrateLevel = value) }
-        record("低码率模式：" + bitrateLabel(value) + " · " + bitrateSummary(value))
-    }
-
-    internal fun bitrateLabel(level: Int): String = when (level.coerceIn(0, 3)) {
-        1 -> "流畅"
-        2 -> "省流"
-        3 -> "极省"
-        else -> "标准"
-    }
-
-    private fun bitrateSummary(level: Int): String = when (level) {
-        1 -> "2.5~3 Mbps"
-        2 -> "1.8~2 Mbps"
-        3 -> "1~1.2 Mbps"
-        else -> "按仪表预设"
-    }
-
     /** 低码率模式只压码率，帧率不动（仪表按帧率逐帧拉取，欠帧会被判超时）。 */
     private fun effectiveProfile(model: InstrumentModel): StreamProfile {
         val base = if (model.autoProfile) {
@@ -356,25 +371,11 @@ class ProjectionService : Service() {
             val h = savedCanvasHeight()
             if (w in 16..3840 && h in 16..2160) StreamProfile.pxcManual(w, h) else model.profile
         } else model.profile
-        val level = state.value.bitrateLevel.coerceIn(0, 3)
         // 帧率设置 0 表示跟随仪表；非 0 作为上限，会被会话里的自动帧率再压一次。
+        // 码率一律用机型预设的标准值：低码率档位已经取消，压码率换来的是明显发糊。
         val fps = state.value.fps.takeIf { it in 15..30 } ?: base.fps()
-        val bitrate = when {
-            level == 0 -> base.bitrate()
-            base.width() <= 800 -> when (level) {
-                1 -> 1_500_000
-                2 -> 1_000_000
-                else -> 600_000
-            }
-            else -> when (level) {
-                1 -> 3_000_000
-                2 -> 2_000_000
-                else -> 1_200_000
-            }
-        }
-        if (fps == base.fps() && bitrate == base.bitrate()) return base
-        // 档位只降码率，帧率保持原值：仪表逐帧拉取时帧率不够会被判超时。
-        return StreamProfile(base.width(), base.height(), fps, bitrate, base.rotation(),
+        if (fps == base.fps()) return base
+        return StreamProfile(base.width(), base.height(), fps, base.bitrate(), base.rotation(),
             base.scale(), base.codec(), base.jpegQuality(), base.transport(), base.manualSize())
     }
 
@@ -1113,7 +1114,11 @@ class ProjectionService : Service() {
             this, target, profile, if (testPattern) null else preview, local, remote,
             onStatus = { status ->
                 main.post {
-                    if (output === session) mutableState.update { it.copy(output = status) }
+                    if (output === session) mutableState.update {
+                        // 仪表回连 10920 时会由 CfmotoConnection 打一条带这个标记的状态，
+                        // 收到即认为“车机已连上”，首页那句提示随之切回“投屏中”。
+                        it.copy(output = status, dashConnected = it.dashConnected || status.contains(DASH_LINKED))
+                    }
                 }
             },
             onLog = { message ->
@@ -1135,16 +1140,30 @@ class ProjectionService : Service() {
             allowPlaceholder = model.cfmoto,
         )
         output = session
+        main.removeCallbacks(statsTick)
+        mutableState.update {
+            it.copy(statLive = true, statFrames = 0, statSeconds = 0, statFps = 0f, statMbps = 0f,
+                statStalls = 0, statKeys = 0, statPeakKiB = 0, statPulls = 0)
+        }
+        main.postDelayed(statsTick, 1_000L)
         if (!testPattern) source?.enableInstrument(true)
         if (!testPattern) source?.let { awaitPreview(it) }
         mutableState.update { it.copy(
             outputRunning = true,
             testPattern = testPattern,
             pendingWifiStart = false,
-            output = if (testPattern) "正在发送动态测试图" else "等待 CarLife 画面",
+            dashConnected = false,
+            dashSlow = false,
+            output = if (testPattern) "正在发送动态测试图" else "正在等车机出画面…",
         ) }
         if (state.value.soundOnPhone) audioPlayer.start()
         sender.execute { session.run() }
+        // 手机侧画面很快就有了，车机那边还要走热点关联 + PXC 握手，8 秒没回连就给一句可执行的提示。
+        main.postDelayed({
+            if (output === session && !state.value.dashConnected) {
+                mutableState.update { it.copy(dashSlow = true, output = "正在等车机出画面…") }
+            }
+        }, 8_000L)
     }
 
     /**
@@ -1201,12 +1220,16 @@ class ProjectionService : Service() {
     /** keepAudio = true 用于自动重连：只停会话，不释放音轨，避免每 5 秒重建一次造成静音和咔哒。 */
     private fun stopOutput(message: String = "投屏已停止", keepAudio: Boolean = false) {
         if (!keepAudio) audioPlayer.stop()
+        main.removeCallbacks(statsTick)
         val session = output ?: return
         output = null
         previewWaitToken++
         session.stop()
         source?.enableInstrument(false)
-        mutableState.update { it.copy(outputRunning = false, testPattern = false, output = message) }
+        mutableState.update {
+            it.copy(outputRunning = false, testPattern = false, dashConnected = false, dashSlow = false,
+                statLive = false, output = message)
+        }
         releaseForegroundIfIdle()
     }
 
@@ -1603,6 +1626,8 @@ class ProjectionService : Service() {
             "FPS", "手机耗时", "新来源帧", "封包", "节奏", "RTCP", "KCP待确认",
             "心跳", "TX 触控", "audio ", "PCM", "统计",
         )
+        /** 仪表 10920 回连成功时打在状态里的标记，首页和这里都认这一句。 */
+        private const val DASH_LINKED = "车机已连上"
         private const val CHANNEL = "projection"
         private const val STOP = "com.example.carwithin.STOP_PROJECTION"
     }

@@ -175,6 +175,8 @@ internal class InstrumentOutput(
         preview?.logger = { message -> onLog(message) }
     }
 
+    fun stats(): CfmotoConnection.Stats? = session.cfmotoStats()
+
     fun run() = session.run()
     fun stop() = session.stop()
 

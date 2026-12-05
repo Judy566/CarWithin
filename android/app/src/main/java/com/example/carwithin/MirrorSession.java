@@ -50,6 +50,12 @@ public final class MirrorSession {
         this(context,null,null,false,profile,source,listener);
         this.local=local;this.remote=remote;
     }
+    /** 首页统计快照：只有春风 PXC 会话才有，其它机型返回 null。 */
+    public CfmotoConnection.Stats cfmotoStats() {
+        CfmotoConnection instruments=cfmoto;
+        return instruments==null?null:instruments.stats();
+    }
+
     public void stop() {
         stopped=true;
         TailingConnection connection=tailing;
