@@ -77,6 +77,18 @@ internal class CarAudioPlayer(private val context: android.content.Context, priv
     private var captureDone = false
     private val captureLimit = 4
 
+    /** ADTS/AAC 解码器（按通道各一份），发送端换编码时用。 */
+    private class Aac(val kind: Int) {
+        var codec: android.media.MediaCodec? = null
+        var rate = 0
+        var channels = 0
+    }
+
+    private val aacs = HashMap<Int, Aac>()
+
+    /** 音频焦点：Android 14+ 后台播媒体不申请会被静音。 */
+    private var focusRequest: android.media.AudioFocusRequest? = null
+
     @Volatile private var enabled = false
 
     /** 被主动停止过（会话结束/关开关）后，不再被“每包自愈”重新拉起。 */
@@ -111,12 +123,22 @@ internal class CarAudioPlayer(private val context: android.content.Context, priv
             lane.track?.let { runCatching { it.flush(); it.release() } }
             lane.track = null
         }
-        if (copy.isEmpty()) return
+        synchronized(aacs) {
+            aacs.values.forEach { runCatching { it.codec?.stop(); it.codec?.release() } }
+            aacs.clear()
+        }
+        abandonFocus()
     }
 
     /** kind: 0 = 媒体音，1 = TTS 播报；规格由调用方按 CarLife 的格式包给出。 */
     fun feed(kind: Int, pcm: ByteArray, sampleRate: Int, channelCount: Int, ts: Long = 0) {
         if (!enabled || pcm.size < 2) return
+        // 发送端改用 AAC/ADTS 时不能按 PCM 硬播（否则满耳噪声），先解码成 PCM 再进轨道。
+        if (isAdts(pcm) && decodeAac(kind, pcm)) return
+        playPcm(kind, pcm, sampleRate, channelCount, fromAac = false)
+    }
+
+    private fun playPcm(kind: Int, pcm: ByteArray, sampleRate: Int, channelCount: Int, fromAac: Boolean) {
         val frameBytes = maxOf(1, channelCount) * 2
         val usable = pcm.size - pcm.size % frameBytes
         if (usable <= 0) return
@@ -147,7 +169,8 @@ internal class CarAudioPlayer(private val context: android.content.Context, priv
         }
         // 坏包筛查：有些包是明文却被 AES 解过，解出来是均匀随机字节，按 PCM 播就是 23ms 满量程噪声。
         // 特征：平均相邻差近 1 万（正常音乐约 1800）、峰值顶满、左右声道几乎不相关。
-        val bad = lane.fed > 0 && (isNoisePacket(frame, lane.channelCount) || (kind == 0 && frame.size != 4096))
+        val bad = !fromAac && lane.fed > 0 &&
+            (isNoisePacket(frame, lane.channelCount) || (kind == 0 && frame.size != 4096))
         val play: ByteArray = if (bad) {
             lane.badPackets++
             if (lane.badPackets == 1L) log("音频坏包：开始静音（" + frame.size + " 字节，后续只计数）")
@@ -315,6 +338,139 @@ internal class CarAudioPlayer(private val context: android.content.Context, priv
     }
 
 
+    /** ADTS 头判定：12 位同步字 0xFFF + layer=0。 */
+    private fun isAdts(data: ByteArray): Boolean =
+        data.size > 7 && (data[0].toInt() and 0xFF) == 0xFF &&
+            (data[1].toInt() and 0xF0) == 0xF0 && (data[1].toInt() and 0x06) == 0
+
+    private fun adtsRate(data: ByteArray): Int {
+        val index = (data[2].toInt() and 0x3C) shr 2
+        return intArrayOf(
+            96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
+            16000, 12000, 11025, 8000, 7350,
+        ).getOrElse(index) { 44100 }
+    }
+
+    private fun adtsChannels(data: ByteArray): Int {
+        val channels = ((data[2].toInt() and 0x01) shl 2) or ((data[3].toInt() and 0xC0) shr 6)
+        return channels.coerceIn(1, 2)
+    }
+
+    /** 从 ADTS 头拼 AudioSpecificConfig（csd-0）：profile + 采样率索引 + 声道。 */
+    private fun aacConfig(data: ByteArray, rate: Int, channels: Int): ByteArray {
+        val index = intArrayOf(
+            96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
+            16000, 12000, 11025, 8000, 7350,
+        ).indexOf(rate).takeIf { it >= 0 } ?: 4
+        val profile = ((data[2].toInt() and 0xC0) shr 6) + 1
+        val value = (profile shl 11) or (index shl 7) or (channels shl 3)
+        return byteArrayOf(((value shr 8) and 0xFF).toByte(), (value and 0xFF).toByte())
+    }
+
+    /** 解一包 ADTS；成功返回 true（音视频链路继续走 AAC 模式）。失败则退回不播。 */
+    private fun decodeAac(kind: Int, data: ByteArray): Boolean {
+        val rate = adtsRate(data)
+        val channels = adtsChannels(data)
+        val aac = synchronized(aacs) {
+            val existing = aacs[kind]
+            if (existing != null && existing.rate == rate && existing.channels == channels) return@synchronized existing
+            existing?.codec?.let { runCatching { it.stop(); it.release() } }
+            val fresh = Aac(kind).also { aacs[kind] = it }
+            fresh.rate = rate
+            fresh.channels = channels
+            fresh
+        }
+        if (aac.codec == null) {
+            val format = android.media.MediaFormat.createAudioFormat(
+                android.media.MediaFormat.MIMETYPE_AUDIO_AAC, rate, channels).apply {
+                setByteBuffer("csd-0", java.nio.ByteBuffer.wrap(aacConfig(data, rate, channels)))
+            }
+            val codec = runCatching {
+                android.media.MediaCodec.createDecoderByType(android.media.MediaFormat.MIMETYPE_AUDIO_AAC)
+            }.getOrNull()
+            if (codec == null) {
+                if (!aacFailedLogged) {
+                    aacFailedLogged = true
+                    log("音频：发送端用 AAC，但本机没有 AAC 解码器，已静音")
+                }
+                return true
+            }
+            if (runCatching { codec.configure(format, null, null, 0); codec.start() }.isFailure) {
+                runCatching { codec.release() }
+                if (!aacFailedLogged) {
+                    aacFailedLogged = true
+                    log("音频：AAC 解码器启动失败，已静音")
+                }
+                return true
+            }
+            aac.codec = codec
+            log("音频：发送端用 AAC（" + rate + "Hz/" + channels + "ch），已启用解码")
+        }
+        val codec = aac.codec ?: return true
+        val inputIndex = runCatching { codec.dequeueInputBuffer(5_000) }.getOrDefault(-1)
+        if (inputIndex >= 0) {
+            val input = codec.getInputBuffer(inputIndex) ?: return true
+            input.clear()
+            input.put(data, 0, data.size)
+            codec.queueInputBuffer(inputIndex, 0, data.size, System.nanoTime() / 1000, 0)
+        }
+        val info = android.media.MediaCodec.BufferInfo()
+        while (true) {
+            val index = runCatching { codec.dequeueOutputBuffer(info, 0) }.getOrDefault(-1)
+            if (index == android.media.MediaCodec.INFO_TRY_AGAIN_LATER) return true
+            if (index == android.media.MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                val out = codec.outputFormat
+                aac.rate = out.getInteger(android.media.MediaFormat.KEY_SAMPLE_RATE)
+                aac.channels = out.getInteger(android.media.MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 2)
+                continue
+            }
+            if (index < 0) return true
+            val buffer = codec.getOutputBuffer(index)
+            if (buffer != null && info.size > 0) {
+                val pcm = ByteArray(info.size)
+                buffer.position(info.offset)
+                buffer.get(pcm, 0, info.size)
+                playPcm(kind, pcm, aac.rate, aac.channels, fromAac = true)
+            }
+            codec.releaseOutputBuffer(index, false)
+        }
+    }
+
+    private var aacFailedLogged = false
+
+    /** 申请媒体音频焦点；只做音量闪避，绝不 pause（暂停会让 write 阻塞、反压整条链路）。 */
+    private fun requestFocus(attributes: AudioAttributes) {
+        if (focusRequest != null) return
+        val audio = runCatching { context.getSystemService(android.media.AudioManager::class.java) }.getOrNull() ?: return
+        val request = android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(attributes)
+            .setWillPauseWhenDucked(false)
+            .setOnAudioFocusChangeListener { change ->
+                val volume = when (change) {
+                    android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> 0.3f
+                    android.media.AudioManager.AUDIOFOCUS_GAIN -> 1.0f
+                    else -> null
+                }
+                if (volume != null) {
+                    synchronized(lanes) { lanes.values.toList() }.forEach { lane ->
+                        runCatching { lane.track?.setVolume(volume) }
+                    }
+                }
+            }
+            .build()
+        val result = runCatching { audio.requestAudioFocus(request) }.getOrElse { -1 }
+        focusRequest = request
+        if (result != android.media.AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+            log("音频焦点被拒绝（" + result + "），后台可能被静音")
+    }
+
+    private fun abandonFocus() {
+        val request = focusRequest ?: return
+        focusRequest = null
+        val audio = runCatching { context.getSystemService(android.media.AudioManager::class.java) }.getOrNull()
+        audio?.let { runCatching { it.abandonAudioFocusRequest(request) } }
+    }
+
     private fun buildTrack(lane: Lane, kind: Int): AudioTrack? {
         val mask = if (lane.channelCount == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
         val minBuffer = runCatching {
@@ -329,6 +485,11 @@ internal class CarAudioPlayer(private val context: android.content.Context, priv
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
                         .setContentType(contentType)
+                        .apply {
+                            // 发送端用 REMOTE_SUBMIX 抓本机声音，声明“不可被采集”把自己摘出去
+                            if (android.os.Build.VERSION.SDK_INT >= 29)
+                                setAllowedCapturePolicy(AudioAttributes.ALLOW_CAPTURE_BY_NONE)
+                        }
                         .build(),
                 )
                 .setAudioFormat(
@@ -369,6 +530,16 @@ internal class CarAudioPlayer(private val context: android.content.Context, priv
         }
         runCatching { track.setVolume(1.0f) }
         runCatching { track.play() }
+        requestFocus(
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                .setContentType(if (kind == 0) AudioAttributes.CONTENT_TYPE_MUSIC else AudioAttributes.CONTENT_TYPE_SPEECH)
+                .apply {
+                    if (android.os.Build.VERSION.SDK_INT >= 29)
+                        setAllowedCapturePolicy(AudioAttributes.ALLOW_CAPTURE_BY_NONE)
+                }
+                .build(),
+        )
         val outputs = runCatching {
             audio?.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS)?.toList()
         }.getOrNull() ?: emptyList()
