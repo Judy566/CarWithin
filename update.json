@@ -1,8 +1,8 @@
 {
-  "versionCode": 108,
-  "versionName": "1.1.7",
-  "apk": "https://github.com/Judy566/CarWithin/releases/download/v1.1.7/CarWithin-1.1.7-release.apk",
-  "sha256": "410999531a02c640ce545f457fe5ea3c7d476608ceb6b86b0dd0aa2d708f461e",
-  "notes": "首页「投屏中」下新增统计行：时长/帧数/平均帧率/平均码率，点开可看断供次数、峰值帧、关键帧、仪表拉帧；停投后保留为「上次投屏」。日志大幅瘦身：心跳 60 秒汇总、身份报文压成摘要、送帧与 114 降频、连接结束去重、会话结束合并一行，并加「会话#N」序号。码率去掉低档位，改按 宽×高×帧率×0.25 估算（1.2M–6M）。",
+  "versionCode": 114,
+  "versionName": "1.2.3",
+  "apk": "https://github.com/Judy566/CarWithin/releases/download/v1.2.3/CarWithin-1.2.3-release.apk",
+  "sha256": "dc7b0f459fff50428a28b40b78e66c5f67ace8a338b5f792a1d51b732a4cefbb",
+  "notes": "1.2.3：仪表退出投屏页后只停画面、保留控制链，重进投屏页自动恢复送帧并补发关键帧；会话结束只以 Wi-Fi 真断为准；解除 SSID 名字限制，支持任意局域网与回环（配合 MockDash 同机测试）；自动连接改为进前台未连热点立刻发起请求；春风送帧改按目标帧率节拍，不再被仪表 60Hz 拉到 50~60fps。",
   "force": false
 }
