@@ -84,6 +84,10 @@ internal data class ProjectionState(
     val statPulls: Int = 0,
     /** 统计是否属于“正在投屏”；停投后保留上一次的数值，首页显示为“上次投屏”。 */
     val statLive: Boolean = false,
+    /** 仪表自己退出了投屏页：会话在待命，不主动请求，等它回投屏页。 */
+    val dashPassive: Boolean = false,
+    /** 仪表退出了投屏页，但会话和控制链还在（不重开、不探测）：画面暂停，回来即续。 */
+    val dashPaused: Boolean = false,
     val logs: List<String> = emptyList(),
 )
 
@@ -108,6 +112,10 @@ class ProjectionService : Service() {
     private var autoOutput = false
     private var cfmotoRetry = 0
     private var cfmotoRetrySince = 0L
+    /** 仪表主动关闭连接后的重连次数：这种断开最常见是它退出投屏页，最多试 3 次就收摊。 */
+    private var cfmotoCloseRetry = 0
+    /** 待命会话的连续次数：仪表一直不回来就别无限挂着。 */
+    private var passiveTries = 0
     private var manualStop = false
     private var pendingRetry = false
     private var previewWaitToken = 0
@@ -119,7 +127,9 @@ class ProjectionService : Service() {
     private val statsTick = object : Runnable {
         override fun run() {
             val live = output?.stats()
-            if (live != null) {
+            // 仪表退出投屏页期间不刷新统计：帧数停在那儿，首页显示“停在 N 帧”，别把均帧率越拖越低。
+            val paused = state.value.dashPaused
+            if (live != null && !paused) {
                 mutableState.update {
                     it.copy(
                         statLive = true,
@@ -299,17 +309,10 @@ class ProjectionService : Service() {
         val target = settings.getString("cfmoto_target", null)?.takeIf { CfmotoProtocol.validIpv4(it) }
             ?: address?.hostAddress?.let { CfmotoProtocol.gateway(it) }.orEmpty()
         val saved = settings.getString("cfmoto_ssid", null)?.takeIf { it.isNotBlank() }
-        val bridged = state.value.cfmotoBridged
-        // 判定只看「当前 SSID 是不是扫码时存下的那个车机热点」，与名字里有没有 CFMOTO 无关，
-        // 这样别的车机（CFDL16-xxxx、NWG150 之类）扫一次码也能正常识别。
-        // 只有还没存过名字（老版本升级上来/没扫过码）时，才退回 CFMOTO 前缀作兜底。
-        val isCfmoto = when {
-            bridged -> true
-            ssid == null -> true // 读不到 SSID（权限/定位关闭）时不阻断投屏
-            saved == null -> CfmotoQr.isCfmotoSsid(ssid)
-            else -> ssid.equals(saved, ignoreCase = true)
-        }
-        val ready = address != null && CfmotoProtocol.validIpv4(target) && isCfmoto
+        // 不再按 SSID 名字判断“是不是车机热点”：只要本机有 Wi-Fi 地址、仪表地址有效就算可投。
+        // 真车机靠地址区分（默认就是热点网关 .1，不在同一网段根本连不上）；
+        // 局域网里拿另一台手机做 mock 仪表时，也不用再伪造 CFMOTO-xxxx 的 SSID。
+        val ready = address != null && CfmotoProtocol.validIpv4(target)
         val previous = state.value
         mutableState.update {
             it.copy(
@@ -320,12 +323,9 @@ class ProjectionService : Service() {
                 connected = ready,
                 connecting = false,
                 connection = when {
-                    address == null -> "未加入热点，去设置页扫码连接车机 Wi-Fi"
-                    !CfmotoProtocol.validIpv4(target) -> "仪表地址无效，请填写仪表热点网关"
-                    bridged -> "已加入热点（系统隐藏热点名）· 本机 " + address.hostAddress
-                    ssid == null -> "已加入热点（系统隐藏热点名）· 本机 " + address.hostAddress
-                    !isCfmoto -> "当前 Wi-Fi「" + ssid + "」不是车机热点，去设置页扫码连接"
-                    else -> "车机 Wi-Fi 已就绪 · 本机 " + address.hostAddress + " · 仪表 " + target
+                    address == null -> "未连接 Wi-Fi，去设置页连上车机热点或局域网"
+                    !CfmotoProtocol.validIpv4(target) -> "仪表地址无效，请填写仪表 IP"
+                    else -> "Wi-Fi 已就绪 · 本机 " + address.hostAddress + " · 仪表 " + target
                 },
             )
         }
@@ -695,19 +695,20 @@ class ProjectionService : Service() {
         settings.edit().putBoolean("auto_connect", on).apply()
         mutableState.update { it.copy(autoConnect = on) }
         if (state.value.model.cfmoto && savedCfmotoSsid().isNotBlank()) {
-            // 开：登记建议网络，之后由系统负责自动加入；关：撤回建议，回到手动/请求式连接。
+            // 只走 requestNetwork（进程内临时绑定这张热点），不用系统建议网络；
+            // 顺手清掉 1.0.67/68 遗留在系统里的建议登记，否则系统会背着我们自动加入。
             clearOldSuggestions()
             refreshCfmoto()
             startWifiWatch()
         }
-        record(if (on) "自动连接投屏：开（Wi-Fi 改为系统建议网络，进入范围自动加入）"
-        else "自动连接投屏：关（Wi-Fi 退回普通连接方式）")
+        record(if (on) "自动连接投屏：开（进前台未连热点时立刻请求连接，会弹一次系统确认）"
+        else "自动连接投屏：关（不再自动连接热点）")
     }
 
     /**
      * App 进入前台：自动连接开着时只在这里判断一次。
-     * 已连上车机热点就投屏；没连上则登记建议网络，前台每 2 秒读一次，最多 90 秒，
-     * 15 秒还没静默连上就主动请求一次（会弹系统确认）。切后台立刻停。
+     * 已连上车机热点就直接投；没连且存过热点，**立刻** requestNetwork（会弹系统确认），
+     * 再用前台轮询兜底最多 90 秒（连接慢/系统延迟回调时也能接上）。切后台立刻停轮询。
      */
     internal fun onAppForeground() {
         // 装完组件/进过 CarWith 之后切回来，状态要重新算一次，提示才会自己消掉。
@@ -732,7 +733,9 @@ class ProjectionService : Service() {
             return
         }
         val ssid = savedCfmotoSsid()
-        record("自动投屏：正在连接 " + ssid + "，最多等 90 秒")
+        record("自动投屏：未连车机热点，立刻请求连接 " + ssid)
+        // 有保存的 SSID 就马上请求，不再等 15 秒静默加入。
+        connectCfmotoWifi(ssid, savedCfmotoPassword(), forceRequest = true)
         startForegroundPoll(ssid)
     }
 
@@ -748,7 +751,7 @@ class ProjectionService : Service() {
 
     private fun startForegroundPoll(ssid: String) {
         val started = android.os.SystemClock.elapsedRealtime()
-        var forced = false
+        // 进前台已经主动请求过了，轮询只负责“等它连上”。
         val task = object : Runnable {
             override fun run() {
                 foregroundPoll = null
@@ -763,12 +766,12 @@ class ProjectionService : Service() {
                 }
                 val elapsed = android.os.SystemClock.elapsedRealtime() - started
                 if (elapsed >= 90_000L) {
-                    record("自动投屏：90 秒内没等到 " + ssid + "，走近后回到 App 会再试")
+                    record("自动投屏：90 秒内没连上 " + ssid + "，走近车机后回到 App 会立刻再请求一次")
                     return
                 }
-                if (!forced && elapsed >= 15_000L && cfmotoRequest == null) {
-                    forced = true
-                    record("自动投屏：静默加入没成功，主动请求一次（会弹确认）")
+                // 请求发出后迟迟没连上（用户没点确认、或系统把请求丢了）：30 秒后再请求一次。
+                if (elapsed >= 30_000L && cfmotoRequest == null) {
+                    record("自动投屏：请求 30 秒仍未连上，再请求一次（会弹确认）")
                     connectCfmotoWifi(ssid, savedCfmotoPassword(), forceRequest = true)
                 }
                 foregroundPoll = this
@@ -1061,7 +1064,8 @@ class ProjectionService : Service() {
         releaseForegroundIfIdle()
     }
 
-    internal fun startOutput(testPattern: Boolean, retry: Boolean = false, userStart: Boolean = false) {
+    internal fun startOutput(testPattern: Boolean, retry: Boolean = false, userStart: Boolean = false,
+                             passive: Boolean = false) {
         if (!retry) {
             cfmotoRetry = 0
             // 只有用户主动点「投送/启动」才解除手动停止的锁；内部自动流程不得解锁。
@@ -1083,12 +1087,11 @@ class ProjectionService : Service() {
                 record("春风投屏缺少本机 Wi-Fi 地址，请先加入仪表热点")
                 return
             }
-            val currentSsid = state.value.wifiSsid
-            if (currentSsid != null && !CfmotoQr.isCfmotoSsid(currentSsid) &&
-                !currentSsid.equals(state.value.cfmotoSavedSsid, ignoreCase = true)) {
-                record("当前 Wi-Fi「" + currentSsid + "」不是 CFMOTO 热点，请先连接仪表热点或扫仪表二维码")
-                return
-            }
+            // 不限制 SSID 名字：只要本机 Wi-Fi 地址能到达填写的仪表地址就允许投屏。
+            // 真车机还是靠地址校验（默认 192.168.0.1，不在热点网段根本连不上）；
+            // 局域网里拿另一台手机做 mock 仪表时，也就不用再伪造 CFMOTO-xxxx 的 SSID。
+            // 读不到 SSID 不算“没连 Wi-Fi”：没给定位权限时系统只回 <unknown ssid>，
+            // 但本机 Wi-Fi 地址是真的有，投屏能不能成由地址和仪表地址决定。
             val address = state.value.cfmotoTarget
             if (!CfmotoProtocol.validIpv4(address)) {
                 record("春风仪表地址无效，请先在当前输出填写地址")
@@ -1117,7 +1120,14 @@ class ProjectionService : Service() {
                     if (output === session) mutableState.update {
                         // 仪表回连 10920 时会由 CfmotoConnection 打一条带这个标记的状态，
                         // 收到即认为“车机已连上”，首页那句提示随之切回“投屏中”。
-                        it.copy(output = status, dashConnected = it.dashConnected || status.contains(DASH_LINKED))
+                        it.copy(output = status,
+                            dashConnected = it.dashConnected || status.contains(DASH_LINKED),
+                            dashPassive = if (status.contains(DASH_LINKED)) false else it.dashPassive,
+                            dashPaused = when {
+                                status.contains(DASH_PAUSED) -> true
+                                status.contains(DASH_RESUMED) || status.contains(DASH_LINKED) -> false
+                            else -> it.dashPaused
+                            })
                     }
                 }
             },
@@ -1132,12 +1142,22 @@ class ProjectionService : Service() {
             onFinished = {
                 main.post {
                     if (output === session) {
+                        // 这一轮活过 20 秒就算“真投起来过”，把主动关闭的重试配额还回去。
+                        if (state.value.statSeconds >= 20) cfmotoCloseRetry = 0
+                        val closedByDash = failed?.let {
+                            it.contains("EOF") || it.contains("对端已关闭") || it.contains("仪表关闭连接") ||
+                                it.contains("待命")
+                        } ?: false
                         stopOutput(failed ?: "仪表投屏会话已结束", keepAudio = true)
-                        retryCfmoto(testPattern, failed)
+                        when {
+                            closedByDash -> enterPassive(testPattern)
+                            failed != null -> retryCfmoto(testPattern, failed)
+                        }
                     }
                 }
             },
             allowPlaceholder = model.cfmoto,
+            passive = passive,
         )
         output = session
         main.removeCallbacks(statsTick)
@@ -1154,7 +1174,13 @@ class ProjectionService : Service() {
             pendingWifiStart = false,
             dashConnected = false,
             dashSlow = false,
-            output = if (testPattern) "正在发送动态测试图" else "正在等车机出画面…",
+            dashPaused = false,
+            output = when {
+                passive -> "待命中：等仪表回投屏页"
+                testPattern -> "正在发送动态测试图"
+                else -> "正在等车机出画面…"
+            },
+            dashPassive = passive,
         ) }
         if (state.value.soundOnPhone) audioPlayer.start()
         sender.execute { session.run() }
@@ -1199,13 +1225,14 @@ class ProjectionService : Service() {
 
     /** 春风会话失败后自动重连：退避对齐 iOS 的 1.5 / 3 / 5 秒，并像 iOS 一样最长追 3 分钟。 */
     private fun retryCfmoto(testPattern: Boolean, failed: String?) {
-        if (!state.value.model.cfmoto || manualStop) return
+        if (!state.value.model.cfmoto) return
+        if (manualStop) { record("不再重连：手动停止过，等你下次点「启动投屏」"); return }
         // 仪表已断电 / 没连上：不再自动重连，避免“熄火了还在一直重试”。
-        if (failed?.contains("已停止投屏") == true) return
+        if (failed?.contains("已停止投屏") == true) { record("不再重连：仪表已停止投屏"); return }
         val now = android.os.SystemClock.elapsedRealtime()
         if (cfmotoRetry == 0) cfmotoRetrySince = now
-        if (now - cfmotoRetrySince > 180_000L) return
-        if (!testPattern && source == null) return
+        if (now - cfmotoRetrySince > 180_000L) { record("不再重连：已连续重试超过 180 秒"); return }
+        if (!testPattern && source == null) { record("不再重连：CarLife 发送端已退出，没有画面可投"); return }
         cfmotoRetry++
         pendingRetry = true
         val delay = when (cfmotoRetry) { 1 -> 1_500L; 2 -> 3_000L; else -> 5_000L }
@@ -1215,6 +1242,29 @@ class ProjectionService : Service() {
             if (output == null && !manualStop && (testPattern || source != null)) startOutput(testPattern, true)
             else releaseForegroundIfIdle()
         }, delay)
+    }
+
+    /**
+     * 仪表自己退出投屏页（EOF）：不再探测把它拽回来，改成“待命”。
+     * CarLife 发送端、预览、音频都不停，只静默重开 10920~10922 监听；仪表回投屏页自己连上来就无缝接上。
+     * 连续 3 次都没等到它回来就收摊，避免无限挂着。
+     */
+    private fun enterPassive(testPattern: Boolean) {
+        if (!state.value.model.cfmoto) return
+        if (manualStop) { record("不再待命：手动停止过，等你下次点「启动投屏」"); return }
+        if (!testPattern && source == null) { record("不再待命：CarLife 发送端已退出，没有画面可投"); return }
+        // 上一轮真投起来过（≥20 秒）就把待命配额还回去。
+        if (state.value.statSeconds >= 20) passiveTries = 0
+        if (passiveTries >= 3) {
+            record("不再待命：仪表连续 3 次没回投屏页，已停止投屏，需要时点「启动投屏」")
+            return
+        }
+        passiveTries++
+        record("仪表退出了投屏，进入待命（第 " + passiveTries + " 次）：不主动请求，等它回投屏页")
+        main.postDelayed({
+            if (output == null && !manualStop) startOutput(testPattern, retry = true, passive = true)
+            else releaseForegroundIfIdle()
+        }, 800L)
     }
 
     /** keepAudio = true 用于自动重连：只停会话，不释放音轨，避免每 5 秒重建一次造成静音和咔哒。 */
@@ -1228,7 +1278,7 @@ class ProjectionService : Service() {
         source?.enableInstrument(false)
         mutableState.update {
             it.copy(outputRunning = false, testPattern = false, dashConnected = false, dashSlow = false,
-                statLive = false, output = message)
+                dashPaused = false, statLive = false, output = message)
         }
         releaseForegroundIfIdle()
     }
@@ -1485,8 +1535,9 @@ class ProjectionService : Service() {
                 }
                 surfaceDecoder.feed(bytes, key, sps, pps, lastPts, width, height)
                 feedInstrument(bytes, key)
-                // 真正出画面说明这轮重连成功，重连预算重新给满，别让抖动把计数累到不再重连。
-                if (cfmotoRetry > 0) {
+                // 只有这一轮真投够 20 秒才算“重连成功”，把重连预算还回去；
+                // 以前每来一帧就清零，短命会话因此永远算“第 1 次”，能把重连上限吃穿。
+                if (cfmotoRetry > 0 && state.value.statSeconds >= 20) {
                     cfmotoRetry = 0
                     cfmotoRetrySince = 0L
                 }
@@ -1628,6 +1679,10 @@ class ProjectionService : Service() {
         )
         /** 仪表 10920 回连成功时打在状态里的标记，首页和这里都认这一句。 */
         private const val DASH_LINKED = "车机已连上"
+        /** 仪表退出投屏页、控制链还在：画面暂停，不重开不探测。 */
+        private const val DASH_PAUSED = "控制链保持"
+        /** 仪表回到投屏页、10920 重连：恢复送帧。 */
+        private const val DASH_RESUMED = "回到投屏页"
         private const val CHANNEL = "projection"
         private const val STOP = "com.example.carwithin.STOP_PROJECTION"
     }

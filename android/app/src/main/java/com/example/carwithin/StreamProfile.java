@@ -46,6 +46,12 @@ public record StreamProfile(int width, int height, int fps, int bitrate, int rot
     /** 春风 6.2 寸老面板：原生 1024×480，25 FPS / 3 Mbit/s。 */
     public static StreamProfile cfmoto6Old(){return new StreamProfile(1024,480,25,3000000,0,Scale.STRETCH,Codec.H264,80,Transport.CFMOTO_TCP);}
     /** 其它 PXC 车型：尺寸、帧率、码率都等仪表在媒体配置里报，0 表示“自动”，仅作握手前的占位值。 */
+    /** 仪表只报尺寸和帧率、不报码率：按 0.25 bit/像素估一个，夹在 1.2–6 Mbit/s。
+     *  1024×516@30 ≈ 3.96M、800×386@25 ≈ 1.93M。 */
+    public static int estimateBitrate(int width,int height,int fps) {
+        long bits=(long)width*(long)height*(long)Math.max(5,Math.min(60,fps))*25L/100L;
+        return (int)Math.max(1_200_000L,Math.min(6_000_000L,bits));
+    }
     public static StreamProfile pxcAuto(){return new StreamProfile(1024,600,0,0,0,Scale.STRETCH,Codec.H264,80,Transport.CFMOTO_TCP);}
     /** 其它 PXC 车型手动画布：宽高由用户填，帧率/码率仍跟仪表；manualSize=true 表示编码尺寸也要按它来。 */
     public static StreamProfile pxcManual(int width,int height){return new StreamProfile(width,height,0,0,0,Scale.STRETCH,Codec.H264,80,Transport.CFMOTO_TCP,true);}

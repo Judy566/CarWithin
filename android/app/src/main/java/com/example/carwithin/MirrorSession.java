@@ -28,6 +28,7 @@ public final class MirrorSession {
     private final File capture;
     private final boolean repeatKey;
     private final StreamProfile profile;
+    private final boolean passive;
     private final FrameSource source;
     private volatile boolean stopped;
     private volatile DatagramSocket video,control;
@@ -39,7 +40,11 @@ public final class MirrorSession {
     private volatile int animationFps;
 
     public MirrorSession(android.content.Context context,P2pController.Route route,File capture,boolean repeatKey,StreamProfile profile,FrameSource source,Listener listener) {
+        this(context,route,capture,repeatKey,profile,source,listener,false);
+    }
+    public MirrorSession(android.content.Context context,P2pController.Route route,File capture,boolean repeatKey,StreamProfile profile,FrameSource source,Listener listener,boolean passive) {
         this.context=context.getApplicationContext();this.route=route;this.capture=capture;this.repeatKey=repeatKey;this.profile=profile;this.listener=listener;
+        this.passive=passive;
         this.animationFps=profile.fps();
         this.source=source!=null?source:(canvas,paint,frame)->{
             canvas.save();canvas.scale(profile.width()/848f,profile.height()/480f);TestPattern.draw(canvas,paint,frame,animationFps);canvas.restore();return true;
@@ -47,7 +52,11 @@ public final class MirrorSession {
     }
     /** 春风走手机加入仪表热点的 PXC 会话，不使用 Wi-Fi Direct 路由。 */
     public MirrorSession(android.content.Context context,Inet4Address local,Inet4Address remote,StreamProfile profile,FrameSource source,Listener listener) {
-        this(context,null,null,false,profile,source,listener);
+        this(context,local,remote,profile,source,listener,false);
+    }
+    /** passive=true：仪表自己退出投屏后的待命会话，只监听不探测。 */
+    public MirrorSession(android.content.Context context,Inet4Address local,Inet4Address remote,StreamProfile profile,FrameSource source,Listener listener,boolean passive) {
+        this(context,null,null,false,profile,source,listener,passive);
         this.local=local;this.remote=remote;
     }
     /** 首页统计快照：只有春风 PXC 会话才有，其它机型返回 null。 */
@@ -82,7 +91,7 @@ public final class MirrorSession {
         boolean zeeho=profile.transport()==StreamProfile.Transport.ZEEHO_TCP && route!=null;
         TailingConnection pxc=zeeho?new TailingConnection(context,route,profile,listener):null;
         tailing=pxc;
-        CfmotoConnection cm=profile.transport()==StreamProfile.Transport.CFMOTO_TCP?new CfmotoConnection(context,local,remote,profile,listener):null;
+        CfmotoConnection cm=profile.transport()==StreamProfile.Transport.CFMOTO_TCP?new CfmotoConnection(context,local,remote,profile,listener,passive):null;
         cfmoto=cm;
         MediaCodec codec=null;GpuEncoderSurface gpu=null;Bitmap bitmap=null;FileOutputStream saved=null;
         long[] packets={0},bytes={0};int frames=0,replies=0,counter=0;long lastReply=0;
@@ -91,13 +100,15 @@ public final class MirrorSession {
             boolean self=route==null&&cm==null;
             int width=profile.width(),height=profile.height();
             int encodeFps=profile.fps();
+            int encodeBitrate=profile.bitrate();
             if(pxc!=null)pxc.start();
             else if(cm!=null) {
                 cm.start();
                 width=cm.width();height=cm.height();
                 // 仪表逐帧按 fps 拉，编码帧率必须不低于仪表要求的帧率，否则欠帧会被判超时。
                 encodeFps=Math.max(30,cm.fps());
-                listener.log("春风 PXC 会话 "+width+"×"+height+" · 仪表帧率 "+cm.fps()+" · 本机编码 "+encodeFps+" FPS / "+profile.bitrate()/1000+"kbps");
+                encodeBitrate=cm.bitrate();
+                listener.log("春风 PXC 会话 "+width+"×"+height+" · 仪表帧率 "+cm.fps()+" · 本机编码 "+encodeFps+" FPS / "+encodeBitrate/1000+"kbps");
             } else if(!self) {
                 video=socket(5012);control=socket(5013);
                 listener.log("UDP 已绑定 "+route.local().getHostAddress()+":5012/5013 → "+route.remote().getHostAddress()+
@@ -107,7 +118,7 @@ public final class MirrorSession {
             if(capture!=null)saved=new FileOutputStream(capture);
             MediaFormat format=MediaFormat.createVideoFormat("video/avc",width,height);
             format.setInteger(MediaFormat.KEY_COLOR_FORMAT,MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-            format.setInteger(MediaFormat.KEY_BIT_RATE,profile.bitrate());format.setInteger(MediaFormat.KEY_FRAME_RATE,encodeFps);
+            format.setInteger(MediaFormat.KEY_BIT_RATE,encodeBitrate);format.setInteger(MediaFormat.KEY_FRAME_RATE,encodeFps);
             format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,1);
             format.setInteger(MediaFormat.KEY_PRIORITY,0);
             format.setInteger(MediaFormat.KEY_LATENCY,1); // Encoder hint; actual support is device dependent.
@@ -131,7 +142,7 @@ public final class MirrorSession {
                 codec=MediaCodec.createByCodecName(name);codec.configure(format,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE);codec.start();
             }
             if(Build.VERSION.SDK_INT>=29)listener.log("编码器能力：硬件加速="+codec.getCodecInfo().isHardwareAccelerated()+"，纯软件="+codec.getCodecInfo().isSoftwareOnly());
-            listener.log("编码器 "+name+"，"+width+"×"+height+" Baseline / "+encodeFps+"fps / "+profile.bitrate()/1000+"kbps；约每0.5秒请求关键帧");
+            listener.log("编码器 "+name+"，"+width+"×"+height+" Baseline / "+encodeFps+"fps / "+encodeBitrate/1000+"kbps；约每0.5秒请求关键帧");
             bitmap=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888);
             Canvas canvas=new Canvas(bitmap);Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
             int[] rgb=gpu==null?new int[width*height]:null;
@@ -173,18 +184,29 @@ public final class MirrorSession {
             long lastStatsAt=began,lastSourceFrames=0,lastEncodedFrames=0,sourceFrames=0;
             record Pending(long captured,long ready,long drawStarted,long queued,boolean fresh) {}
             Map<Long,Pending> inFlight=new HashMap<>();
+            byte[] lastKey=null;long lastKeyAt=0;
             long conversionNs=0,conversionCount=0,codecNs=0,codecCount=0;
             long sourceNs=0,busNs=0,phoneNs=0,phoneMaxNs=0,freshCount=0,sendNs=0,sendMaxNs=0,sendCount=0;
             long inputMaxNs=0,lastOutputNs=0,outputGapMaxNs=0;int keyCount=0,maxFrameBytes=0;
             while(!stopped && (!self || SystemClock.elapsedRealtime()-began<3000)) {
                 long now=SystemClock.elapsedRealtime();
                 // 春风由仪表逐帧请求驱动：一个请求只允许一帧在飞，编码完立刻发，与 iOS 端顺序一致。
-                if(cm!=null && cm.videoEpoch()!=videoEpoch) {videoEpoch=cm.videoEpoch();nextSync=now;}
+                if(cm!=null && cm.videoEpoch()!=videoEpoch) {
+                    videoEpoch=cm.videoEpoch();nextSync=now;
+                    // 仪表重进投屏页时先把它看到过的最后一帧关键帧补出去，省掉等新 IDR 的那半秒黑屏。
+                    if(lastKey!=null && SystemClock.elapsedRealtime()-lastKeyAt<3000 && cm.frameRequestPending()) {
+                        try{cm.sendAvc(lastKey);packets[0]++;bytes[0]+=lastKey.length;}catch(Exception ignored){}
+                    }
+                }
+                // 春风原先“仪表发一个 114 就交一帧”，面板按 60Hz 拉，结果实际送帧跑到 50~60fps，
+                // 一半是同一张画面重复编码。改成和参考实现一致：编码节奏由本机目标帧率决定，
+                // 仪表拉了才从已编好的帧里给一个，多出来的请求被容量 1 的队列合并。
+                boolean paced=FramePacing.shouldSubmit(now,nextFrame,lastSubmittedAt,source.hasFreshFrame(),encodeFps);
                 boolean due=(kcpRef==null || kcpRef.waitSnd()<256) &&
-                    (cm!=null ? (inFlight.isEmpty() && cm.frameRequestPending())
-                        : (inFlight.size()<2 && FramePacing.shouldSubmit(now,nextFrame,lastSubmittedAt,source.hasFreshFrame(),encodeFps)));
+                    (cm!=null ? (inFlight.isEmpty() && cm.frameRequestPending() && paced)
+                        : (inFlight.size()<2 && paced));
                 if(due) {
-                    if(now>=nextSync) {Bundle b=new Bundle();b.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME,0);codec.setParameters(b);nextSync=now+500;}
+                    if(now>=nextSync) {nextSync=now+500;if(cm==null||cm.mediaOpen()) {Bundle b=new Bundle();b.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME,0);codec.setParameters(b);}}
                     long drawStartedNs=SystemClock.elapsedRealtimeNanos();
                     boolean painted=source.draw(canvas,paint,submitted);
                     // 没画出来就不提交，114 请求仍留在队列里等真正的画面（不送占位帧）。
@@ -232,23 +254,26 @@ public final class MirrorSession {
                     data=Avc.annexB(partial.toByteArray());partial.reset();key=partialKey||Avc.hasNal(data,5);partialKey=false;
                     if(key && (!Avc.hasNal(data,7)||!Avc.hasNal(data,8)))data=Avc.join(csd,data);
                     if(key && (!Avc.hasNal(data,7)||!Avc.hasNal(data,8)))throw new IllegalStateException("关键帧缺少 SPS/PPS");
+                    if(key){lastKey=data;lastKeyAt=SystemClock.elapsedRealtime();}
                     if(firstPts<0)firstPts=info.presentationTimeUs;
                     long timestamp=Math.max(0,(info.presentationTimeUs-firstPts)/1000);
                     if(saved!=null)saved.write(data);
                     long sendStartedNs=SystemClock.elapsedRealtimeNanos();
+                    boolean delivered=true;
                     if(pxc!=null) {
                         pxc.sendAvc(data);
                         packets[0]++;
                         bytes[0]+=data.length;
                     } else if(cm!=null) {
-                        cm.sendAvc(data);
-                        packets[0]++;
-                        bytes[0]+=data.length;
+                        // 仪表退出投屏页时这一帧丢弃（不是失败）：编码器和控制会话都留着，它回来即继续。
+                        delivered=cm.sendAvc(data);
+                        if(delivered){packets[0]++;bytes[0]+=data.length;}
                     } else protocol.sendFrame(data,timestamp,key,repeatKey,p->{
                         if(stopped)throw new InterruptedIOException("已停止");
                         if(kcpRef!=null){kcpRef.send(p);kcpRef.update(SystemClock.elapsedRealtime());}
                         else{if(video!=null)video.send(new DatagramPacket(p,p.length));packets[0]++;bytes[0]+=p.length;}
                     });frames++;
+                    if(!delivered) continue;   // 没人拉帧的这段不计入送帧统计
                     long sentNs=SystemClock.elapsedRealtimeNanos(),sendElapsed=sentNs-sendStartedNs;
                     if(lastOutputNs>0)outputGapMaxNs=Math.max(outputGapMaxNs,sentNs-lastOutputNs);
                     lastOutputNs=sentNs;maxFrameBytes=Math.max(maxFrameBytes,data.length);if(key)keyCount++;

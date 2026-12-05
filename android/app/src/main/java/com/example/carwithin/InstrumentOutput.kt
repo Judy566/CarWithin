@@ -154,6 +154,7 @@ internal class InstrumentOutput(
     onLog: (String) -> Unit,
     onFinished: () -> Unit,
     allowPlaceholder: Boolean = false,
+    passive: Boolean = false,
 ) {
     private val listener = object : MirrorSession.Listener {
         override fun log(message: String) {
@@ -169,7 +170,7 @@ internal class InstrumentOutput(
     private val session = if (route != null)
         MirrorSession(context, route, null, false, profile, preview?.source(profile, allowPlaceholder), listener)
     else
-        MirrorSession(context, local, remote, profile, preview?.source(profile, allowPlaceholder), listener)
+        MirrorSession(context, local, remote, profile, preview?.source(profile, allowPlaceholder), listener, passive)
 
     init {
         preview?.logger = { message -> onLog(message) }

@@ -1,5 +1,6 @@
 package com.example.carwithin;
 
+import android.net.ConnectivityManager;
 import android.net.Network;
 import android.content.Context;
 import android.content.SharedPreferences;
@@ -82,6 +83,8 @@ final class CfmotoConnection implements AutoCloseable {
     private volatile long lastHeartbeatLog;
     /** 同一端口的“连接结束”只报一次：10922 上可能挂着两条控制连接，断开会各报一遍。 */
     private final Set<Integer> reportedClosures = ConcurrentHashMap.newKeySet();
+    /** 待命模式：仪表自己退出投屏后只监听、不探测——那个 status:true 会把仪表重新拽回投屏页。 */
+    private final boolean passive;
     /** 本次连接是第几次会话：连测两三次时，导出日志里能直接数出来。 */
     private static final java.util.concurrent.atomic.AtomicInteger SESSIONS = new java.util.concurrent.atomic.AtomicInteger();
     private final int sessionNo;
@@ -111,6 +114,17 @@ final class CfmotoConnection implements AutoCloseable {
     private volatile long lastFrameAt;
     /** 车机热点对应的 Network；出站探测/回连的 socket 显式绑到它，进程默认网络仍可留给移动数据。 */
     private static volatile Network bindNetwork;
+    /** 10920 是否还连着：仪表退出投屏页只会关这一条，控制链照旧，会话不能因此判死。 */
+    private volatile boolean mediaOpen;
+    /** 还活着的控制连接条数：全为 0 且长时间无报文，才允许兜底探测一次。 */
+    private final AtomicInteger liveControls = new AtomicInteger();
+    /** 媒体通道空闲的提示只打一次，恢复连接后重新放行。 */
+    private volatile boolean mediaIdleLogged;
+    /** 是否曾经出现过“仪表退出投屏页”（10920 断过一次）：之后的 10920 接入都算恢复。 */
+    private volatile boolean mediaClosedOnce;
+    /** 兜底探测只做一次：Wi-Fi 还在、但 60 秒一条控制连接都没有（多半是仪表自己重启了 PXC）。 */
+    private volatile boolean escapeProbed;
+    private volatile long lastMediaIdleLogAt;
 
     static void setBindNetwork(Network network) { bindNetwork = network; }
 
@@ -118,6 +132,12 @@ final class CfmotoConnection implements AutoCloseable {
 
     CfmotoConnection(Context context, Inet4Address local, Inet4Address remote, StreamProfile profile,
                      MirrorSession.Listener listener) {
+        this(context, local, remote, profile, listener, false);
+    }
+
+    CfmotoConnection(Context context, Inet4Address local, Inet4Address remote, StreamProfile profile,
+                     MirrorSession.Listener listener, boolean passive) {
+        this.passive = passive;
         this.context = context;
         this.local = local;
         this.remote = remote;
@@ -141,11 +161,29 @@ final class CfmotoConnection implements AutoCloseable {
             ServerSocket server = track(new ServerSocket());
             server.setReuseAddress(true);
             try {
-                server.bind(new InetSocketAddress(local, port));
+                // 绑通配地址：正常车机连本机热点 IP，同一台手机装 mock 仪表时 127.0.0.1 也要能进。
+                server.bind(new InetSocketAddress(port));
             } catch (BindException e) {
                 throw new IOException(instrument + " TCP " + port + " 被占用，请退出官方投屏 App 后重试", e);
             }
             threads.execute(() -> accept(server, port));
+        }
+        if (passive) {
+            listener.log(instrument + " 会话#" + sessionNo + " 待命 · 监听 " + local.getHostAddress()
+                    + ":10922/10921/10920，不主动请求，等仪表回投屏页自己接上");
+            listener.stats(instrument + " 待命中 · 等仪表回投屏页");
+            // 仪表回投屏页会自己发起控制/媒体连接；等到媒体配置（或会话被关）再往下走。
+            // 不用探测，也不设 20 秒死线：待命可以很长，一旦超时（10 分钟）就交给上层收摊。
+            long until = System.nanoTime() + TimeUnit.MINUTES.toNanos(10);
+            while (!closed && failure == null && configured.getCount() != 0) {
+                if (System.nanoTime() >= until) throw new IOException(instrument + " 待命 10 分钟没等到仪表回投屏页");
+                Thread.sleep(50);
+            }
+            check();
+            listener.log(instrument + " 待命中等到仪表回连，媒体协商完成 " + width + "×" + height + "@" + fps);
+            watchStall();
+            listener.stats(instrument + " 已连接 · " + width + "×" + height + " · 等待逐帧拉流");
+            return;
         }
         listener.log(instrument + " 会话#" + sessionNo + " 开始 · TCP 已监听 " + local.getHostAddress()
                 + ":10922/10921/10920 · 探测 " + remote.getHostAddress() + ":10930");
@@ -183,7 +221,39 @@ final class CfmotoConnection implements AutoCloseable {
         listener.log(instrument + " 媒体协商完成，" + width + "×" + height + "@" + fps + "，等待仪表逐帧请求");
         watchIdle();
         watchStall();
+        watchEscapeProbe();
         listener.stats(instrument + " 已连接 · " + width + "×" + height + " · 等待逐帧拉流");
+    }
+
+    /**
+     * 会话结束只认“Wi-Fi 真没了”这种硬事实（由上层在热点断开时关掉本会话）。
+     * 但还有一种死锁：Wi-Fi 一直在，仪表自己重启了 PXC，它只会等探测、不会主动回连。
+     * 兜底：Wi-Fi 在、60 秒一条控制连接都没有、也没有任何报文，才探测一次，失败不再重试。
+     */
+    private void watchEscapeProbe() {
+        threads.execute(() -> {
+            while (!closed && failure == null) {
+                try {
+                    Thread.sleep(5000);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                if (closed || failure != null) return;
+                if (escapeProbed || liveControls.get() > 0) continue;
+                long now = SystemClock.elapsedRealtime();
+                if (now - sessionStartAt < 60_000L) continue;
+                long inbound = inboundAt.get();
+                if (inbound > 0 && now - inbound < 60_000L) continue;
+                escapeProbed = true;
+                listener.log(instrument + " Wi-Fi 还在但 60 秒没有任何控制连接：兜底探测一次，不循环" + clock());
+                try {
+                    probe();
+                } catch (IOException error) {
+                    listener.log(instrument + " 兜底探测未通过（" + error.getMessage() + "），继续监听，不再重试");
+                }
+            }
+        });
     }
 
     /**
@@ -304,13 +374,27 @@ final class CfmotoConnection implements AutoCloseable {
             Socket socket = new Socket();
             resources.add(socket);
             try {
-                Network net = bindNetwork;
-                if (net != null) {
-                    try { net.bindSocket(socket); }
-                    catch (Exception ignored) { }
+                boolean loopback = remote.isLoopbackAddress();
+                if (loopback) {
+                    // 本机回环不进 Wi-Fi 网卡：既不能绑网卡地址，也不能绑到某个 Network，
+                    // 进程一旦被 bindProcessToNetwork 钉在 Wi-Fi 上，连 127.0.0.1 会直接报不可达。
+                    ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
+                    Network pinned = manager == null ? null : manager.getBoundNetworkForProcess();
+                    if (manager != null && pinned != null) manager.bindProcessToNetwork(null);
+                    try {
+                        socket.connect(new InetSocketAddress(remote, CfmotoProtocol.PORT_PROBE), 3000);
+                    } finally {
+                        if (manager != null && pinned != null) manager.bindProcessToNetwork(pinned);
+                    }
+                } else {
+                    Network net = bindNetwork;
+                    if (net != null) {
+                        try { net.bindSocket(socket); }
+                        catch (Exception ignored) { }
+                    }
+                    socket.bind(new InetSocketAddress(local, 0));
+                    socket.connect(new InetSocketAddress(remote, CfmotoProtocol.PORT_PROBE), 3000);
                 }
-                socket.bind(new InetSocketAddress(local, 0));
-                socket.connect(new InetSocketAddress(remote, CfmotoProtocol.PORT_PROBE), 3000);
                 socket.setSoTimeout(4000);
                 String body = new JSONObject().put("phoneType", "Android")
                         .put("packageName", context.getPackageName()).toString();
@@ -357,19 +441,32 @@ final class CfmotoConnection implements AutoCloseable {
                 socket.setTcpNoDelay(true);
                 socket.setSoTimeout(0);
                 Network net = bindNetwork;
-                if (net != null) {
+                if (net != null && !socket.getInetAddress().isLoopbackAddress()) {
                     // 入站连接也尽量钉在车机热点上，避免默认网络切走时回包走错网卡（失败不影响会话）。
                     try { net.bindSocket(socket); } catch (Exception ignored) { }
                 }
                 if (port == CfmotoProtocol.PORT_VIDEO) {
-                    if (video != null) {
+                    Socket previous = video;
+                    if (previous != null && !previous.isClosed()) {
                         socket.close();
                         continue;
                     }
+                    boolean resumed = mediaClosedOnce;
                     video = socket;
+                    mediaOpen = true;
+                    mediaIdleLogged = false;
+                    // 旧一轮的拉帧请求已经作废，留着会让第一帧写给一个不存在的 114。
+                    frameRequests.clear();
                     videoArrived.countDown();
-                    // 这一句是“车机真的连上了”的硬证据：首页据此把“等车机出画面”切回“投屏中”。
-                    listener.stats(instrument + " 车机已连上 · 正在协商画面");
+                    if (resumed) {
+                        videoEpoch++;
+                        listener.log(instrument + " ★ 仪表回到投屏页，媒体流重连（10920）" + clock());
+                        listener.stats(instrument + " 车机已回到投屏页 · 恢复送帧");
+                        // videoEpoch 变化会让 MirrorSession 立刻补一个关键帧请求，旧 IDR 不再复用。
+                    } else {
+                        // 这一句是“车机真的连上了”的硬证据：首页据此把“等车机出画面”切回“投屏中”。
+                        listener.stats(instrument + " 车机已连上 · 正在协商画面");
+                    }
                 }
                 threads.execute(() -> handle(socket, port));
             }
@@ -380,6 +477,7 @@ final class CfmotoConnection implements AutoCloseable {
 
     private void handle(Socket socket, int port) {
         int index = port == CfmotoProtocol.PORT_CONTROL ? controlConnections.incrementAndGet() : 0;
+        if (port == CfmotoProtocol.PORT_CONTROL) liveControls.incrementAndGet();
         try {
             if (port == CfmotoProtocol.PORT_CONTROL) {
                 listener.log(instrument + " ★ 控制连接#" + index + " 接入 " + clock());
@@ -408,15 +506,38 @@ final class CfmotoConnection implements AutoCloseable {
                 }
             }
         } catch (Exception e) {
-            // 控制/媒体通道断开只是这一条连接结束，仪表会自己重连；只有视频通道断了才算会话失败。
+            // 控制/媒体通道断开只是这一条连接结束，仪表会自己重连；
+            // 视频通道断开也**不算会话失败**——那是仪表退出了投屏页，控制链还活着，等它回来自动接上。
             String text = e.getClass().getSimpleName() + (e.getMessage() == null ? "" : ": " + e.getMessage());
             if (port == CfmotoProtocol.PORT_VIDEO) {
-                fail(e);
+                mediaGone(socket, text);
             } else if (reportedClosures.add(port)) {
                 listener.log(instrument + " TCP" + port + " 连接结束：" + text + clock()
                         + "（心跳累计 " + heartbeatIn.get() + " 次）");
             }
+        } finally {
+            if (port == CfmotoProtocol.PORT_CONTROL) liveControls.decrementAndGet();
         }
+    }
+
+    /**
+     * 10920 断开 = 仪表退出了投屏页（返回键/切页面/SET 前），不是车机没了。
+     * 这里只停画面：编码器、预览、CarLife、10921/10922 心跳全部保留，等仪表自己重新连 10920。
+     */
+    private void mediaGone(Socket socket, String reason) {
+        // 超级容错：这条旧连接被新连接顶替时，别把新连接的状态清掉。
+        if (socket != video) return;
+        video = null;
+        mediaOpen = false;
+        mediaClosedOnce = true;
+        frameRequests.clear();
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastMediaIdleLogAt >= 5000L) {
+            lastMediaIdleLogAt = now;
+            listener.log(instrument + " 仪表退出投屏页：媒体流断开（" + reason
+                    + "）· 控制链保持（10921/10922 与心跳仍在），CarLife 与预览继续跑，不探测、不重开，等它回投屏页");
+        }
+        listener.stats(instrument + " 仪表已退出投屏 · 控制链保持");
     }
 
     private String clock() { return " [" + (SystemClock.elapsedRealtime() - sessionStartAt) + "ms]"; }
@@ -620,15 +741,14 @@ final class CfmotoConnection implements AutoCloseable {
                         autoFps = Math.max(15, Math.min(30, autoFps));
                         // 仪表只报尺寸和帧率、不报码率：按面积×帧率估一个（0.25 bit/像素），
                         // 比 0.30 略低，给 2.4G 车机热点留带宽余量。
-                        long autoBitrate = (long) (width * (long) height * autoFps * 0.25);
-                        autoBitrate = Math.max(1_200_000L, Math.min(6_000_000L, autoBitrate));
+                        long autoBitrate = StreamProfile.estimateBitrate(width, height, autoFps);
                         // 帧率只允许往下压，避免拉帧跟不上编码。
                         fps = profile.fps() > 0 ? Math.min(profile.fps(), autoFps) : autoFps;
                         fps = Math.max(15, Math.min(30, fps));
-                        // 码率按本次协商的尺寸/帧率现算（像素×帧率×0.25），不再受机型预设限制；
-                        // 旧的低码率档位已经删除，避免把 1024×516@30 压到 1.2M 那种明显发糊的水平。
-                        bitrate = (int) autoBitrate;
-                        listener.log(instrument + " 尺寸取仪表 帧率=" + autoFps + " 估算码率=" + autoBitrate
+                        // 码率必须按最终编码尺寸和帧率再算一次：仪表报的 515 会被我们补成 516，
+                        // 而且编码器是在这里之后才创建的，只有把值写回 bitrate，编码器才会真按它配。
+                        bitrate = StreamProfile.estimateBitrate(width, height, fps);
+                        listener.log(instrument + " 尺寸取仪表 帧率=" + autoFps + " 估算码率=" + bitrate
                                 + " → 编码 " + fps + "fps / " + bitrate / 1000 + "kbps"
                                 + (manual ? "（手动画布）" : autoProfile ? "（其它 PXC 自动档）" : ""));
                     } else if (width != capture.width() || height != capture.height()) {
@@ -698,18 +818,29 @@ final class CfmotoConnection implements AutoCloseable {
     /** 窥视：仪表手上是否已经有一个待回的 114（不移除，真正消费在 sendAvc 里）。 */
     boolean frameRequestPending() { return !frameRequests.isEmpty(); }
 
-    void sendAvc(byte[] annexB) throws IOException {
+    boolean mediaOpen() { return mediaOpen; }
+
+    /**
+     * 送一帧：只有仪表真的在逐帧拉取时才写。
+     * 仪表退出投屏页（10920 没了）或十秒不来拉帧时，这一帧直接丢弃并返回 false——
+     * 这是“画面暂时没人要”，不是会话失败：编码器、预览、控制链都留着，仪表回到投屏页立刻继续。
+     */
+    boolean sendAvc(byte[] annexB) throws IOException {
         check();
         Socket socket = video;
-        if (socket == null) throw new IOException(instrument + " 视频通道未连接");
+        if (socket == null) {
+            noteMediaIdle(instrument + " 媒体流未连接（仪表在投屏页外）");
+            return false;
+        }
         // 与官方实现一致：一帧只回一个 114，且必须等仪表来拉才写。
-        // 等不到说明仪表已经不再逐帧拉取（退出投屏/改页面），交给上层断会话重连。
         try {
-            if (frameRequests.poll(10, TimeUnit.SECONDS) == null)
-                throw new SocketTimeoutException(instrument + " 10 秒内没有收到逐帧拉取请求，仪表可能已退出投屏");
+            if (frameRequests.poll(10, TimeUnit.SECONDS) == null) {
+                noteMediaIdle(instrument + " 10 秒没有逐帧拉取请求（仪表不在拉帧）");
+                return false;
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new IOException(instrument + " 等待逐帧请求被中断");
+            return false;
         }
         check();
         long now = SystemClock.elapsedRealtime();
@@ -717,7 +848,13 @@ final class CfmotoConnection implements AutoCloseable {
             stallCount++;
             listener.log(instrument + " 写帧间隔 " + (now - lastFrameAt) + "ms（超过 2 秒，画面曾断供）" + clock());
         }
-        write(socket, CfmotoProtocol.frame(annexB));
+        try {
+            write(socket, CfmotoProtocol.frame(annexB));
+        } catch (IOException broken) {
+            // 写失败说明这条 10920 已经废了：按“仪表退出投屏页”处理，不牵连整个会话。
+            mediaGone(socket, broken.getClass().getSimpleName() + (broken.getMessage() == null ? "" : ": " + broken.getMessage()));
+            return false;
+        }
         lastFrameAt = now;
         framesSent++;
         bytesSent += annexB.length;
@@ -725,6 +862,15 @@ final class CfmotoConnection implements AutoCloseable {
         if (Avc.hasNal(annexB, 5)) keyFrames++;
         if (framesSent <= 3 || framesSent % 300 == 0)
             listener.log(instrument + " 已送 " + framesSent + " 帧 · 本帧 " + annexB.length + " 字节");
+        return true;
+    }
+
+    /** 媒体通道空闲的提示每轮只打一次，别让“丢帧”变成每帧一行日志。 */
+    private void noteMediaIdle(String reason) {
+        if (!mediaIdleLogged) {
+            mediaIdleLogged = true;
+            listener.log(instrument + " 暂停送帧：" + reason + " · 会话与控制链保持，仪表回来即继续" + clock());
+        }
     }
 
     /** 首页统计用的快照：这里只统计“已送到仪表”的帧，真正的空口/解码丢帧只有仪表有账。 */
@@ -797,6 +943,7 @@ final class CfmotoConnection implements AutoCloseable {
     @Override
     public void close() {
         closed = true;
+        mediaOpen = false;
         // 唤醒还阻塞在 sendAvc 里等 114 的线程，让它走 check() 退出。
         frameRequests.offer(1);
         for (Closeable resource : resources) {

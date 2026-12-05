@@ -697,6 +697,8 @@ class MainActivity : ComponentActivity() {
                 }
                 val statusText = when {
                     // 手机画面是本机解码出来的，早就有了；车机还要走热点关联和握手，所以分开说。
+                    state.outputRunning && state.dashPassive -> "待命中 · 等仪表回投屏页"
+                    state.outputRunning && state.dashPaused -> "仪表已退出投屏 · 控制链保持"
                     state.outputRunning && !state.dashConnected && state.dashSlow ->
                         "车机没连上：请确认已打开车机二维码界面"
                     state.outputRunning && !state.dashConnected -> "正在等车机出画面…"
@@ -712,12 +714,14 @@ class MainActivity : ComponentActivity() {
                         else "%d:%02d".format(seconds / 60, seconds % 60)
                     val smooth = state.statFps >= state.fps * 0.85f
                     Text(
-                        (if (state.statLive) "" else "上次投屏 · ") + clock(state.statSeconds) + " · " +
+                        (if (state.dashPaused) "已暂停 · " else if (state.statLive) "" else "上次投屏 · ") +
+                            clock(state.statSeconds) + " · " +
                             state.statFrames + " 帧 · " + "%.1f".format(state.statFps) + " fps · " +
                             "%.1f".format(state.statMbps) + " Mbps",
                         style = MaterialTheme.typography.bodySmall,
                         // 帧率掉到目标 85% 以下说明仪表拉不快了（空口或解码跟不上），点开看细节。
-                        color = if (smooth || !state.statLive) MaterialTheme.colorScheme.onSurfaceVariant else Orange,
+                        color = if (smooth || !state.statLive || state.dashPaused)
+                            MaterialTheme.colorScheme.onSurfaceVariant else Orange,
                         modifier = Modifier.clickable { statsOpen = true },
                     )
                     if (statsOpen) {
