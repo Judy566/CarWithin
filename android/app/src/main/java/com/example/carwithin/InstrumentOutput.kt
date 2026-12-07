@@ -68,6 +68,29 @@ internal class VideoPreview {
         }
     }
 
+    /**
+     * libyuv 直写路径：ARGB 缓冲直接拷进预览位图。
+     * 以前是 libyuv → 解码器中间位图 → Canvas.drawBitmap 再画一遍，这里省掉那次整帧绘制，
+     * 一加实测能省 1.1ms，联发科那台省得更多。
+     */
+    @Synchronized
+    fun updateBuffer(buffer: java.nio.ByteBuffer, width: Int, height: Int) {
+        val previous = bitmap
+        val target = if (previous != null && previous.width == width && previous.height == height) {
+            previous
+        } else {
+            previous?.recycle()
+            Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { bitmap = it }
+        }
+        buffer.rewind()
+        target.copyPixelsFromBuffer(buffer)
+        serial++
+        if (!restoreLogged) {
+            restoreLogged = true
+            logger?.invoke("预览已获得画面 " + target.width + "×" + target.height)
+        }
+    }
+
     /** retain=true 时只标记换代、不释放位图：新会话可以拿上一张画面应答仪表第一个 114。 */
     @Synchronized
     fun clear(retain: Boolean = false) {
@@ -94,6 +117,10 @@ internal class VideoPreview {
         private var fresh = false
         private var updates = 0L
         private val area = RectF()
+
+        override fun frameSize(): IntArray? = synchronized(this@VideoPreview) {
+            bitmap?.let { intArrayOf(it.width, it.height) }
+        }
 
         override fun draw(canvas: Canvas, paint: Paint, frame: Int): Boolean = synchronized(this@VideoPreview) {
             val picture = bitmap
@@ -157,12 +184,9 @@ internal class InstrumentOutput(
     passive: Boolean = false,
 ) {
     private val listener = object : MirrorSession.Listener {
-        override fun log(message: String) {
-            if (!message.startsWith("FPS：") && !message.startsWith("手机耗时") &&
-                !message.startsWith("新来源帧") && !message.startsWith("封包/发送") &&
-                !message.startsWith("节奏：") && !message.startsWith("RTCP #") &&
-                !message.startsWith("KCP待确认")) onLog(message)
-        }
+        // 全部原样上交：以前这里又过滤了一遍“FPS/手机耗时/…”这类行，
+        // 结果画布耗时之类的诊断根本写不进导出文件。哪些行不进首页列表，交给 record() 的 NOISE 判断。
+        override fun log(message: String) = onLog(message)
         override fun stats(message: String) = onStatus(message)
         override fun finished() = onFinished()
     }

@@ -122,6 +122,8 @@ final class CfmotoConnection implements AutoCloseable {
     private volatile boolean mediaIdleLogged;
     /** 是否曾经出现过“仪表退出投屏页”（10920 断过一次）：之后的 10920 接入都算恢复。 */
     private volatile boolean mediaClosedOnce;
+    /** 媒体通道每断一次就换代：看门狗靠它把“告警只打一次”的标记一起复位。 */
+    private volatile long mediaEpochAt;
     /** 兜底探测只做一次：Wi-Fi 还在、但 60 秒一条控制连接都没有（多半是仪表自己重启了 PXC）。 */
     private volatile boolean escapeProbed;
     private volatile long lastMediaIdleLogAt;
@@ -221,6 +223,7 @@ final class CfmotoConnection implements AutoCloseable {
         listener.log(instrument + " 媒体协商完成，" + width + "×" + height + "@" + fps + "，等待仪表逐帧请求");
         watchIdle();
         watchStall();
+        watchControls();
         watchEscapeProbe();
         listener.stats(instrument + " 已连接 · " + width + "×" + height + " · 等待逐帧拉流");
     }
@@ -285,7 +288,10 @@ final class CfmotoConnection implements AutoCloseable {
                     continue;
                 }
                 long idle = now - last;
-                if (idle > idleStopSeconds * 1000L) {
+                // 仪表退出投屏页后可能连心跳一起停（10920 已断），这时不能按原来的 15 秒杀会话：
+                // 它随时可能按 SET 回来，杀掉就要整套重启。放宽到 3 倍，仍能兜住真断电。
+                long limit = (mediaOpen ? idleStopSeconds : Math.max(idleStopSeconds * 3, 45)) * 1000L;
+                if (idle > limit) {
                     fail(new IOException(instrument + " 已 " + (idle / 1000) + " 秒没有任何报文，判定仪表已断电，已停止投屏"));
                     return;
                 }
@@ -304,6 +310,7 @@ final class CfmotoConnection implements AutoCloseable {
             boolean warnedNoPull = false;
             boolean warnedNoSource = false;
             long lastPauseLogAt = 0;
+            long epoch = mediaEpochAt;
             while (!closed && failure == null) {
                 try {
                     Thread.sleep(500);
@@ -315,6 +322,12 @@ final class CfmotoConnection implements AutoCloseable {
                 long started = videoStartedAt.get();
                 if (started == 0) continue;
                 long now = SystemClock.elapsedRealtime();
+                if (epoch != mediaEpochAt) {
+                    // 媒体通道断过一次又接回来：上一轮的告警标记作废，重新按新基准算。
+                    epoch = mediaEpochAt;
+                    warnedNoPull = false;
+                    warnedNoSource = false;
+                }
                 long sincePull = now - Math.max(pullAt.get(), started);
                 int pulls = pullsFromVideo.get() + pullsFromMedia.get();
                 if (pulls > 0) {
@@ -330,6 +343,37 @@ final class CfmotoConnection implements AutoCloseable {
                 } else if (!warnedNoPull && now - started >= 5000L) {
                     warnedNoPull = true;
                     listener.log(instrument + " 开流 5 秒未收到 114 拉帧：画布 " + width + "×" + height + " 可能不被这台面板接受");
+                }
+            }
+        });
+    }
+
+    /**
+     * 控制链（10921/10922）全断、画面却还在送：以前首页一直显示“投屏中”，看不出控制链已经没了。
+     * 这里把状态降级成“画面在 · 控制链已断开”，等新控制连接进来再恢复。
+     */
+    private void watchControls() {
+        threads.execute(() -> {
+            boolean lost = false;
+            while (!closed && failure == null) {
+                try {
+                    Thread.sleep(1000);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                if (closed || failure != null) return;
+                int controls = liveControls.get();
+                if (controls == 0 && mediaOpen) {
+                    if (!lost) {
+                        lost = true;
+                        listener.log(instrument + " 控制链已断开（10921/10922 全无连接），画面仍在发送，收到新连接即恢复" + clock());
+                        listener.stats(instrument + " 画面在 · 控制链已断开");
+                    }
+                } else if (controls > 0 && lost) {
+                    lost = false;
+                    listener.log(instrument + " 控制链已恢复（" + controls + " 条）" + clock());
+                    listener.stats(instrument + " 已连接 · " + width + "×" + height + " · 等待逐帧拉流");
                 }
             }
         });
@@ -531,10 +575,20 @@ final class CfmotoConnection implements AutoCloseable {
         mediaOpen = false;
         mediaClosedOnce = true;
         frameRequests.clear();
+        // 看门狗的基准必须跟着媒体一起复位：以前只清了排队请求，pullAt/lastFrameAt 还是上一轮的旧值，
+        // 仪表回投屏页之后会被判成“暂停拉帧 10 秒”“持续拉帧但 12 秒没有新画面”，纯属误报。
+        videoStartedAt.set(0);
+        pullAt.set(0);
+        lastFrameAt = 0;
+        mediaEpochAt = SystemClock.elapsedRealtime();
         long now = SystemClock.elapsedRealtime();
-        if (now - lastMediaIdleLogAt >= 5000L) {
+        // 异常类原因（尺寸变化、IO 报错）不能被“退出投屏页”那 5 秒节流吃掉，
+        // 之前媒体流静默死掉、日志里一行都没有，就是这么丢的。
+        boolean abnormal = reason != null && (reason.contains("Exception") || reason.contains("Illegal")
+                || reason.contains("IOException") || reason.contains("变化"));
+        if (abnormal || now - lastMediaIdleLogAt >= 5000L) {
             lastMediaIdleLogAt = now;
-            listener.log(instrument + " 仪表退出投屏页：媒体流断开（" + reason
+            listener.log(instrument + (abnormal ? " 媒体流异常断开（" : " 仪表退出投屏页：媒体流断开（") + reason
                     + "）· 控制链保持（10921/10922 与心跳仍在），CarLife 与预览继续跑，不探测、不重开，等它回投屏页");
         }
         listener.stats(instrument + " 仪表已退出投屏 · 控制链保持");
@@ -733,6 +787,17 @@ final class CfmotoConnection implements AutoCloseable {
                         } else {
                             width = capture.width();
                             height = capture.height();
+                            // 有的硬件编码器只接受 16 对齐的边长（联发科的 c2.mtk.avc.encoder 就是），
+                            // 而春风面板会报 516 这种非 16 对齐的高度。本机吃不下时，直接把真实编码尺寸
+                            // 报回仪表（528），让它按这个尺寸解码；不要在编码器那一层偷偷放大再拉伸画面。
+                            if ((width % 16 != 0 || height % 16 != 0) && !MirrorSession.encoderSupports(width, height)) {
+                                int alignedWidth = (width + 15) / 16 * 16;
+                                int alignedHeight = (height + 15) / 16 * 16;
+                                listener.log(instrument + " 本机编码器不支持 " + width + "×" + height
+                                        + "（需 16 对齐），编码尺寸改为 " + alignedWidth + "×" + alignedHeight + " 并据此回 17");
+                                width = alignedWidth;
+                                height = alignedHeight;
+                            }
                         }
                         // 先按当前编码尺寸算“自动值”：800 宽是 5 寸；宽 ≥1000 且高 ≤484 是
                         // 1024×480 的 6 寸窄屏，只给 25 帧；其余按面积×帧率估码率（0.30 bit/像素）。
@@ -752,7 +817,17 @@ final class CfmotoConnection implements AutoCloseable {
                                 + " → 编码 " + fps + "fps / " + bitrate / 1000 + "kbps"
                                 + (manual ? "（手动画布）" : autoProfile ? "（其它 PXC 自动档）" : ""));
                     } else if (width != capture.width() || height != capture.height()) {
-                        throw new IOException("仪表会话内媒体尺寸发生变化，请重新连接");
+                        // 我们自己把高度对齐过 16（516→528）时，仪表回投屏页会按它原本的 516 再报一次——
+                        // 这是同一块屏，不是“尺寸变了”，直接按当前编码尺寸再回一次 17 就行。
+                        int alignedW = (capture.width() + 15) / 16 * 16;
+                        int alignedH = (capture.height() + 15) / 16 * 16;
+                        boolean sameScreen = (capture.width() == width || alignedW == width)
+                                && (capture.height() == height || alignedH == height);
+                        if (!sameScreen) {
+                            throw new IOException("仪表会话内媒体尺寸发生变化，请重新连接");
+                        }
+                        listener.log(instrument + " 仪表回报 " + capture.width() + "×" + capture.height()
+                                + "，仍按编码尺寸 " + width + "×" + height + " 应答（本机 16 对齐）");
                     }
                 }
                 auxiliary(socket, port, CfmotoProtocol.MEDIA_CONFIG_CAPTURE + 1, request.token(),
@@ -860,8 +935,8 @@ final class CfmotoConnection implements AutoCloseable {
         bytesSent += annexB.length;
         if (annexB.length > peakFrameBytes) peakFrameBytes = annexB.length;
         if (Avc.hasNal(annexB, 5)) keyFrames++;
-        if (framesSent <= 3 || framesSent % 300 == 0)
-            listener.log(instrument + " 已送 " + framesSent + " 帧 · 本帧 " + annexB.length + " 字节");
+        if (framesSent <= 3 || framesSent % 1000 == 0)
+            listener.log(instrument + " 已送 " + framesSent + " 帧 · 本帧 " + Math.round(annexB.length / 1024.0) + " KiB");
         return true;
     }
 

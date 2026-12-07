@@ -27,6 +27,7 @@ import com.example.carwithin.handlebar.HandlebarDispatch
 import com.example.carwithin.handlebar.HandlebarPrefs
 import com.example.carwithin.vendor.carlife.CarLifeLink
 import com.example.carwithin.vendor.media.H264Decoder
+import com.example.carwithin.vendor.media.YuvConverter
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -69,6 +70,10 @@ internal data class ProjectionState(
     val pendingWifiStart: Boolean = false,
     /** 投屏时是否由本 App 接管 CarLife 音频并放到手机/蓝牙；默认关闭，打开后才有声音。 */
     val soundOnPhone: Boolean = false,
+    /** 是否把系统通知画到投屏画面上（需要系统“通知使用权”，未授权时恒为 false）。 */
+    val notifyBanner: Boolean = false,
+    /** 通知使用权是否已授予。 */
+    val notifyGranted: Boolean = false,
     /** 仪表是否已经回连上来（10920 的 accept 成功）：用来区分“手机有画面”和“车机有画面”。 */
     val dashConnected: Boolean = false,
     /** 开流后 8 秒仍没等到仪表回连：首页提示检查仪表是否开机、是否在车机热点上。 */
@@ -195,6 +200,8 @@ class ProjectionService : Service() {
             it.copy(fps = settings.getInt("fps", 0).takeIf { fps -> fps in listOf(0, 20, 25, 30) } ?: 0,
                 model = savedModel,
                 autoConnect = settings.getBoolean("auto_connect", false),
+                notifyBanner = NotificationAccess.isEnabled(this) && NotificationAccess.isGranted(this),
+                notifyGranted = NotificationAccess.isGranted(this),
                 soundOnPhone = settings.getBoolean("sound_on_phone", false),
                 cfmotoProjected = settings.getBoolean("cfmoto_projected", false))
         }
@@ -691,6 +698,30 @@ class ProjectionService : Service() {
         record(if (on) "声音：通过手机发声（接管 CarLife 音频）" else "声音：不接管 CarLife 音频")
     }
 
+    /** 通知卡片开关：没有授权时不生效。 */
+    internal fun setNotifyBanner(on: Boolean) {
+        val granted = NotificationAccess.isGranted(this)
+        if (on && !granted) {
+            NotificationAccess.setEnabled(this, false)
+            mutableState.update { it.copy(notifyBanner = false, notifyGranted = false) }
+            record("通知投屏：还没授予“通知使用权”，先去系统设置里打开")
+            return
+        }
+        NotificationAccess.setEnabled(this, on)
+        mutableState.update { it.copy(notifyBanner = on, notifyGranted = granted) }
+        record(if (on) "通知投屏：开（投屏时右上角显示通知卡片）" else "通知投屏：关")
+    }
+
+    /** 从系统设置授予/撤销后回到 App：以系统实际状态为准同步开关。 */
+    internal fun refreshNotificationAccess() {
+        val granted = NotificationAccess.isGranted(this)
+        val on = NotificationAccess.isEnabled(this) && granted
+        if (!granted) NotificationAccess.setEnabled(this, false)
+        val old = mutableState.value
+        if (old.notifyGranted != granted || old.notifyBanner != on)
+            mutableState.update { it.copy(notifyGranted = granted, notifyBanner = on) }
+    }
+
     internal fun setAutoConnect(on: Boolean) {
         settings.edit().putBoolean("auto_connect", on).apply()
         mutableState.update { it.copy(autoConnect = on) }
@@ -1148,9 +1179,19 @@ class ProjectionService : Service() {
                             it.contains("EOF") || it.contains("对端已关闭") || it.contains("仪表关闭连接") ||
                                 it.contains("待命")
                         } ?: false
+                        // 本机根本没有能用的 H.264 编码器（或者打开编码器就失败）：重试一百次也一样，
+                        // 以前这种情况下 CarLife 还在后台一帧一帧解，预览、音频、CPU 全在空转。
+                        val permanent = failed?.let {
+                            it.contains("没有可用的 H.264 编码器") || it.contains("没有支持此配置") ||
+                                it.contains("编码器不可用") || it.contains("打开编码器失败")
+                        } ?: false
                         stopOutput(failed ?: "仪表投屏会话已结束", keepAudio = true)
                         when {
                             closedByDash -> enterPassive(testPattern)
+                            permanent -> {
+                                record("本机编码器不可用，不再重连，一并结束 CarLife 以免空转解码")
+                                source?.let { finishSource(it, "编码器不可用，已结束 CarLife") }
+                            }
                             failed != null -> retryCfmoto(testPattern, failed)
                         }
                     }
@@ -1435,6 +1476,7 @@ class ProjectionService : Service() {
         private var height = InstrumentOutput.HEIGHT
         private var lastPts = 0L
         private var lastReport = 0L
+        private var timingTick = 0
         private var closed = false
         @Volatile var hasPicture = false
             private set
@@ -1559,6 +1601,8 @@ class ProjectionService : Service() {
         }
 
         override fun onBitmap(bitmap: Bitmap) = preview.update(bitmap)
+        override fun onFrameBuffer(buffer: java.nio.ByteBuffer, width: Int, height: Int) =
+            preview.updateBuffer(buffer, width, height)
         override fun onFrameRendered(totalFrames: Long, luminance: Int) = Unit
 
         @Synchronized
@@ -1575,6 +1619,13 @@ class ProjectionService : Service() {
             instrumentDecoder?.release()
             instrumentDecoder = if (enabled) H264Decoder(this) else null
             instrumentWaitingForKey = enabled
+            if (enabled) {
+                // 打一行就能判断加速路径当前是哪种形态：没生效就说明退回 Java 循环了。
+                val order = if (YuvConverter.bitmapByteOrder() == 1) "R,G,B,A" else "B,G,R,A"
+                record(
+                    "YUV 转换：" + (if (YuvConverter.available()) "libyuv（NEON）· 位图字节序 $order" else "libyuv 不可用，退回 Java 循环"),
+                )
+            }
             // 保留上一张画面：仪表开流后 ~100ms 就会来第一个 114，手里必须立刻有帧可交（C 版）。
             preview.clear(retain = true)
             record("预览状态：" + preview.describe() + (if (preview.hasFrame()) "（沿用上一帧）" else "（为空，等关键帧）"))
@@ -1615,6 +1666,9 @@ class ProjectionService : Service() {
             lastReport = now
             lastReceived = received
             lastRendered = rendered
+            // 解码 + YUV 转换 + 位图拷贝的真实耗时：每 5 秒一行就够看趋势，每秒一行太刷屏。
+            timingTick++
+            if (timingTick % 5 == 0) instrumentDecoder?.takeTiming()?.let { record(it) }
             android.util.Log.i("CarWithinPreview", description + " · 解码输入丢帧 " + surfaceDecoder.dropped)
             dispatch { mutableState.update { it.copy(source = description, width = actualWidth, height = actualHeight) } }
             if (surfaceDecoder.needsKeyFrame && now - lastRequested >= 3000) {
@@ -1675,7 +1729,7 @@ class ProjectionService : Service() {
         /** 诊断页不需要的噪音行：统计、心跳、抓包细节。 */
         private val NOISE = listOf(
             "FPS", "手机耗时", "新来源帧", "封包", "节奏", "RTCP", "KCP待确认",
-            "心跳", "TX 触控", "audio ", "PCM", "统计",
+            "心跳", "TX 触控", "audio ", "PCM", "统计", "解码耗时",
         )
         /** 仪表 10920 回连成功时打在状态里的标记，首页和这里都认这一句。 */
         private const val DASH_LINKED = "车机已连上"

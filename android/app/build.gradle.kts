@@ -21,8 +21,8 @@ android {
         applicationId = "com.xmz28.carwithin"
         minSdk = 26
         targetSdk = 36
-        versionCode = 114
-        versionName = "1.2.3"
+        versionCode = 127
+        versionName = "1.2.16"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -53,6 +53,13 @@ android {
         jniLibs {
             // 压缩存放 .so：安装时解压，启动略慢一点，但包体直接小两三兆。
             useLegacyPackaging = true
+        }
+    }
+    externalNativeBuild {
+        cmake {
+            // libyuv 只用来做 YUV→ARGB，纯 C++，不带 STL 依赖。
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
         }
     }
     compileOptions {

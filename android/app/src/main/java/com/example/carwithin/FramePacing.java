@@ -3,16 +3,19 @@ package com.example.carwithin;
 /** Shared cadence subtracts processing time, without queueing catch-up work. */
 public final class FramePacing {
     private FramePacing() {}
+    /** 帧率一律夹到 5–30：某台仪表报 60 时宁可降频，也别让一处参数把整个会话判失败。 */
+    public static int clampFps(int fps) {
+        return fps<5?5:(fps>30?30:fps);
+    }
     public static long intervalMs(int fps) {
-        if(fps<5 || fps>30)throw new IllegalArgumentException("FPS须为5–30");
-        return Math.round(1000.0/fps);
+        return Math.round(1000.0/clampFps(fps));
     }
     public static long delayMs(long start,long end,int fps) {
         return Math.max(1,intervalMs(fps)-Math.max(0,end-start));
     }
     /** Leave an idle slot for a late fresh frame instead of filling it with stale content. */
     public static boolean shouldSubmit(long now,long nextDue,long lastSubmitted,boolean fresh,int fps) {
-        long repeatAfter=Math.max(100,intervalMs(fps)*2);
+        long repeatAfter=Math.max(300,intervalMs(fps)*2);
         return now>=nextDue && (fresh || lastSubmitted<0 || now-lastSubmitted>=repeatAfter);
     }
     /** Small scheduler jitter keeps the cadence grid; a long stall starts a new grid. */

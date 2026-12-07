@@ -21,6 +21,8 @@ public final class MirrorSession {
         default void submitted() {}
         default long maxReadyGapNs() { return 0; }
         default void close() {}
+        /** 当前源帧的像素尺寸；拿不到返回 null。合成画布按它开，缩放交给 GL，别在 CPU 画布上缩。 */
+        default int[] frameSize() { return null; }
     }
     private final android.content.Context context;
     private final P2pController.Route route;
@@ -95,6 +97,7 @@ public final class MirrorSession {
         cfmoto=cm;
         MediaCodec codec=null;GpuEncoderSurface gpu=null;Bitmap bitmap=null;FileOutputStream saved=null;
         long[] packets={0},bytes={0};int frames=0,replies=0,counter=0;long lastReply=0;
+        NotificationBanner.beginSession();
         try {
             if(stopped)return;
             boolean self=route==null&&cm==null;
@@ -106,7 +109,9 @@ public final class MirrorSession {
                 cm.start();
                 width=cm.width();height=cm.height();
                 // 仪表逐帧按 fps 拉，编码帧率必须不低于仪表要求的帧率，否则欠帧会被判超时。
-                encodeFps=Math.max(30,cm.fps());
+                // 但实测这条面板自己每秒只拉得走 20 帧，按 30 的网格空转只会多编重复帧、白发热，
+                // 所以上限收到 20（不低于 15），帧率只降不升，编码器参数全程不动。
+                encodeFps=Math.min(20,Math.max(15,FramePacing.clampFps(cm.fps())));
                 encodeBitrate=cm.bitrate();
                 listener.log("春风 PXC 会话 "+width+"×"+height+" · 仪表帧率 "+cm.fps()+" · 本机编码 "+encodeFps+" FPS / "+encodeBitrate/1000+"kbps");
             } else if(!self) {
@@ -116,34 +121,63 @@ public final class MirrorSession {
             }
             animationFps=encodeFps;
             if(capture!=null)saved=new FileOutputStream(capture);
-            MediaFormat format=MediaFormat.createVideoFormat("video/avc",width,height);
-            format.setInteger(MediaFormat.KEY_COLOR_FORMAT,MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-            format.setInteger(MediaFormat.KEY_BIT_RATE,encodeBitrate);format.setInteger(MediaFormat.KEY_FRAME_RATE,encodeFps);
-            format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,1);
-            format.setInteger(MediaFormat.KEY_PRIORITY,0);
-            format.setInteger(MediaFormat.KEY_LATENCY,1); // Encoder hint; actual support is device dependent.
-            if(Build.VERSION.SDK_INT>=29)format.setInteger(MediaFormat.KEY_MAX_B_FRAMES,0);
-            format.setInteger(MediaFormat.KEY_PROFILE,MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
-            int level=profile.avcLevel();
-            format.setInteger(MediaFormat.KEY_LEVEL,level==30?MediaCodecInfo.CodecProfileLevel.AVCLevel3:level==31?MediaCodecInfo.CodecProfileLevel.AVCLevel31:MediaCodecInfo.CodecProfileLevel.AVCLevel4);
-            String name=new MediaCodecList(MediaCodecList.REGULAR_CODECS).findEncoderForFormat(format);
-            try {
-                if(name==null)throw new IllegalStateException("没有Surface H.264编码器");
-                codec=MediaCodec.createByCodecName(name);codec.configure(format,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE);
-                gpu=new GpuEncoderSurface(codec.createInputSurface(),width,height);codec.start();
-                listener.log("输入路径：OpenGL → 编码器Surface（省去CPU RGB→YUV，来源仍为Bitmap）");
-            } catch(Exception e) {
-                if(gpu!=null){gpu.close();gpu=null;}
-                if(codec!=null){codec.release();codec=null;}
-                listener.log("Surface初始化不可用，回退原YUV输入："+e.getMessage());
-                format.setInteger(MediaFormat.KEY_COLOR_FORMAT,MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
-                name=new MediaCodecList(MediaCodecList.REGULAR_CODECS).findEncoderForFormat(format);
-                if(name==null)throw new IllegalStateException("手机没有支持此配置的 H.264 编码器");
-                codec=MediaCodec.createByCodecName(name);codec.configure(format,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE);codec.start();
+            // 编码器在这一步最容易“整台手机会话全废”：findEncoderForFormat 是逐条比对的，
+            // 只要 profile/level/尺寸/帧率里有一条不被支持就返回 null。国产 ROM 常见的情况是
+            // 只声明 High profile、或高度必须 16 对齐，于是按 Baseline + 516 高度一次都匹配不上。
+            // 所以这里不再一锤定音，而是排一串“逐级放宽”的方案挨个 configure，谁能起来用谁。
+            String chosenName=null;
+            String chosenNote=null;
+            for(EncoderPlan plan:encoderPlans(width,height,encodeFps,encodeBitrate)) {
+                if(plan.name==null)continue;
+                MediaCodec candidate=null;GpuEncoderSurface surface=null;
+                try {
+                    candidate=MediaCodec.createByCodecName(plan.name);
+                    candidate.configure(plan.format,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE);
+                    if(plan.surface)surface=new GpuEncoderSurface(candidate.createInputSurface(),plan.width,plan.height);
+                    candidate.start();
+                } catch(Exception e) {
+                    if(surface!=null){surface.close();surface=null;}
+                    if(candidate!=null){try{candidate.release();}catch(Throwable ignored){}}
+                    listener.log("编码器第 "+(plan.rung)+" 档不可用（"+plan.name+"）："+e.getMessage());
+                    continue;
+                }
+                codec=candidate;gpu=surface;width=plan.width;height=plan.height;
+                chosenName=plan.name;chosenNote=plan.note;
+                listener.log("编码器第 "+plan.rung+" 档可用："+plan.note);
+                break;
             }
+            if(codec==null)throw new IllegalStateException("这台手机没有可用的 H.264 编码器（见上方编码器诊断）");
+            if(gpu!=null)listener.log("输入路径：OpenGL → 编码器Surface（省去CPU RGB→YUV，来源仍为Bitmap）");
             if(Build.VERSION.SDK_INT>=29)listener.log("编码器能力：硬件加速="+codec.getCodecInfo().isHardwareAccelerated()+"，纯软件="+codec.getCodecInfo().isSoftwareOnly());
-            listener.log("编码器 "+name+"，"+width+"×"+height+" Baseline / "+encodeFps+"fps / "+encodeBitrate/1000+"kbps；约每0.5秒请求关键帧");
-            bitmap=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888);
+            listener.log("编码器 "+chosenName+"，"+width+"×"+height+" / "+encodeFps+"fps / "+encodeBitrate/1000+"kbps；约每 2 秒一帧关键帧");
+            if(!chosenNote.startsWith("标准配置"))listener.log("注意：本次用了放宽配置（"+chosenNote+"），画面或帧率可能与标准档略有差别");
+            listener.log("降耗参数：目标 "+encodeFps+"fps · 关键帧间隔 2 秒 · 静止补帧上限 300ms · 码率模式 "
+                    +(chosenNote.contains("CBR")?"CBR（峰值受控）":"VBR（该档编码器不支持 CBR）"));
+            // 合成画布尽量直接用“源帧的原始尺寸”，把 516→528 这点缩放留给 GPU（GL viewport 本来就在缩）。
+            // 在软件画布上做一次 1024×516→1024×528 的双线性缩放，荣耀那台要 30~40ms/帧，
+            // 直接吃掉 20fps 的全部预算；同样的活在 GL 上不到 1ms。
+            // 只有 YUV 输入（gpu==null）才必须严格等于编码尺寸。
+            int paintWidth=width,paintHeight=height;
+            int[] frameSize=gpu==null||source==null?null:source.frameSize();
+            if(frameSize!=null && frameSize[0]>=16 && frameSize[1]>=16
+                    && frameSize[0]<=4096 && frameSize[1]<=4096) {
+                paintWidth=frameSize[0];paintHeight=frameSize[1];
+            } else if(gpu!=null) {
+                // 开画布时 CarLife 往往还没出帧（编码器要先建），此时只能用协商尺寸。
+                // 用向 CarLife 请求的 profile 尺寸当画布：春风这条链路里它就是源的原始尺寸
+                // （仪表要 516、编码器只吃 16 对齐的 528 时，差的这 12 行交给 GL 去放大）。
+                // 只在“同一块屏”时替换：一条边相等、另一条偏差 ≤5%，避免真换了分辨率时拉伸过头。
+                int pw=profile.width(),ph=profile.height();
+                int tolW=Math.max(8,width/20),tolH=Math.max(8,height/20);
+                if(pw>=16 && ph>=16 && pw<=4096 && ph<=4096
+                        && (pw==width||ph==height)
+                        && Math.abs(pw-width)<=tolW && Math.abs(ph-height)<=tolH) {
+                    paintWidth=pw;paintHeight=ph;
+                }
+            }
+            if(paintWidth!=width||paintHeight!=height)
+                listener.log("合成画布按源尺寸 "+paintWidth+"×"+paintHeight+" 开（缩放交给 GL），编码尺寸 "+width+"×"+height);
+            bitmap=Bitmap.createBitmap(paintWidth,paintHeight,Bitmap.Config.ARGB_8888);
             Canvas canvas=new Canvas(bitmap);Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
             int[] rgb=gpu==null?new int[width*height]:null;
             byte[] yRow=gpu==null?new byte[width]:null;
@@ -206,9 +240,25 @@ public final class MirrorSession {
                     (cm!=null ? (inFlight.isEmpty() && cm.frameRequestPending() && paced)
                         : (inFlight.size()<2 && paced));
                 if(due) {
-                    if(now>=nextSync) {nextSync=now+500;if(cm==null||cm.mediaOpen()) {Bundle b=new Bundle();b.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME,0);codec.setParameters(b);}}
+                    // 首帧一到就把画布换成源的原始尺寸：编码器建得比 CarLife 出帧早，开画布时还不知道源多大，
+                    // 这一行保证“第一次提交”之前一定对齐到真尺寸，之后再不动 GL 的纹理尺寸。
+                    if(submitted==0 && gpu!=null && source!=null) {
+                        int[] fs=source.frameSize();
+                        if(fs!=null && fs[0]>=16 && fs[1]>=16 && fs[0]<=4096 && fs[1]<=4096
+                                && (fs[0]!=bitmap.getWidth() || fs[1]!=bitmap.getHeight())) {
+                            paintWidth=fs[0];paintHeight=fs[1];
+                            bitmap.recycle();
+                            bitmap=Bitmap.createBitmap(paintWidth,paintHeight,Bitmap.Config.ARGB_8888);
+                            canvas=new Canvas(bitmap);
+                            paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
+                            listener.log("首帧到达，合成画布改为源尺寸 "+paintWidth+"×"+paintHeight
+                                    +"（缩放交给 GL），编码尺寸仍为 "+width+"×"+height);
+                        }
+                    }
+                    if(now>=nextSync) {nextSync=now+2000;if(cm==null||cm.mediaOpen()) {Bundle b=new Bundle();b.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME,0);codec.setParameters(b);}}
                     long drawStartedNs=SystemClock.elapsedRealtimeNanos();
                     boolean painted=source.draw(canvas,paint,submitted);
+                    if(painted)NotificationBanner.draw(canvas,paintWidth,paintHeight);
                     // 没画出来就不提交，114 请求仍留在队列里等真正的画面（不送占位帧）。
                     int input=painted?(gpu!=null?0:codec.dequeueInputBuffer(0)):-1;
                     if(input>=0) {
@@ -235,7 +285,14 @@ public final class MirrorSession {
                     if(output==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         MediaFormat actual=codec.getOutputFormat();csd=new byte[0];
                         for(String k:new String[]{"csd-0","csd-1"})if(actual.containsKey(k))csd=Avc.join(csd,Avc.annexB(Avc.bytes(actual.getByteBuffer(k))));
-                        listener.log("实际输出 "+actual);continue;
+                        listener.log("实际输出 " + actual.getInteger("width") + "×" + actual.getInteger("height")
+                                + " @" + (actual.containsKey("frame-rate") ? actual.getInteger("frame-rate") : 0) + "fps"
+                                + " · " + (actual.containsKey("bitrate") ? actual.getInteger("bitrate") / 1000 : 0) + "kbps"
+                                + " · " + (actual.containsKey("bitrate-mode") ? (actual.getInteger("bitrate-mode") == 2 ? "CBR" : "VBR") : "?")
+                                + " · profile " + (actual.containsKey("profile") ? actual.getInteger("profile") : -1)
+                                + " · level " + (actual.containsKey("level") ? actual.getInteger("level") : -1)
+                                + (actual.containsKey("crop-bottom") ? " · crop-bottom " + actual.getInteger("crop-bottom") : ""));
+                        continue;
                     }
                     if(output<0)continue;
                     byte[] data;
@@ -316,14 +373,13 @@ public final class MirrorSession {
                     listener.stats((self?"本机自检":"发送中")+" · "+rates+"\n累计编码 "+frames+" 帧 · "+(tcpPull?"TCP":"RTP")+" "+packets[0]+" 包 / "+bytes[0]/1024+" KiB\n"+
                         (self?"未发送网络数据":tcpPull?"仪表已请求 "+packets[0]+" 帧": "仪表 RTCP 回应 "+replies+" 次"+(lastReply==0?"；尚无回应":"；距上次 "+(now-lastReply)/1000+" 秒")));
                     listener.log("FPS："+rates+"，目标 "+encodeFps+" FPS");
-                    if(kcpRef!=null)listener.log("KCP待确认/排队："+kcpRef.waitSnd()+"段");
-                    listener.log(String.format(Locale.US,"手机耗时：画面合成+输入准备 %.1f ms/帧，编码提交至输出 %.1f ms/帧，待编码 %d 帧（非端到端延迟）",
-                        conversionNs/1e6/Math.max(1,conversionCount),codecNs/1e6/Math.max(1,codecCount),inFlight.size()));
-                    if(freshCount>0)listener.log(String.format(Locale.US,"新来源帧：采集转换 %.1f ms，等候编码 %.1f ms，处理开始至发送返回 %.1f / 最大 %.1f ms（%d帧；不含仪表显示/空口排队）",
-                        sourceNs/1e6/freshCount,busNs/1e6/freshCount,phoneNs/1e6/freshCount,phoneMaxNs/1e6,freshCount));
-                    listener.log(String.format(Locale.US,"封包/发送：平均 %.1f / 最大 %.1f ms/帧",sendNs/1e6/Math.max(1,sendCount),sendMaxNs/1e6));
-                    listener.log(String.format(Locale.US,"节奏：来源最大间隔 %.1f ms，输出最大间隔 %.1f ms，输入最长 %.1f ms，最大压缩帧 %.1f KiB，关键帧 %d（静止补帧间隔会变长）",
-                        source.maxReadyGapNs()/1e6,outputGapMaxNs/1e6,inputMaxNs/1e6,maxFrameBytes/1024.0,keyCount));
+                    if(kcpRef!=null && kcpRef.waitSnd()>0)listener.log("KCP待确认/排队："+kcpRef.waitSnd()+"段");
+                    // 每秒只留两行：帧率和耗时。调试期的“新来源帧/封包/节奏”三行合并进末尾，
+                    // 平时看导出文件不再被这些数字刷屏；出问题时这些数还在。
+                    listener.log(String.format(Locale.US,
+                        "手机耗时：合成+输入 %.1f ms/帧，编码提交至输出 %.1f ms/帧，待编码 %d 帧 · 最大压缩帧 %.1f KiB · 关键帧 %d",
+                        conversionNs/1e6/Math.max(1,conversionCount),codecNs/1e6/Math.max(1,codecCount),
+                        inFlight.size(),maxFrameBytes/1024.0,keyCount));
                     inputMaxNs=0;outputGapMaxNs=0;keyCount=0;maxFrameBytes=0;
                     sourceNs=0;busNs=0;phoneNs=0;phoneMaxNs=0;freshCount=0;sendNs=0;sendMaxNs=0;sendCount=0;
                     conversionNs=0;conversionCount=0;codecNs=0;codecCount=0;
@@ -336,6 +392,7 @@ public final class MirrorSession {
                 (capture==null?"":"，本机视频="+capture.getName()));
         } catch(Exception e) {if(!stopped)listener.log("会话失败："+e.getClass().getSimpleName()+" / "+e.getMessage());}
         finally {
+            NotificationBanner.endSession();
             if(pxc!=null){pxc.finishMedia();pxc.close();tailing=null;}
             if(cm!=null){cm.close();cfmoto=null;}
             if(control!=null) {try {byte[] b=NinebotProtocol.bye();control.send(new DatagramPacket(b,b.length));}catch(Exception ignored){} control.close();control=null;}
@@ -353,6 +410,7 @@ public final class MirrorSession {
         long timestampBase=new java.security.SecureRandom().nextInt()&0xffffffffL,lastTimestamp=timestampBase;
         long[] packetCount={0},byteCount={0};int frames=0,replies=0,counter=0;
         boolean self=route==null;
+        NotificationBanner.beginSession();
         try {
             if(!self){video=socket(5012);control=socket(5013);}
             if(capture!=null)saved=new FileOutputStream(capture);
@@ -367,6 +425,7 @@ public final class MirrorSession {
                 long now=SystemClock.elapsedRealtime();
                 if(now>=nextFrame) {
                     if(source.draw(canvas,paint,frames)) {
+                        NotificationBanner.draw(canvas,profile.width(),profile.height());
                         encoded.reset();if(!bitmap.compress(Bitmap.CompressFormat.JPEG,profile.jpegQuality(),encoded))throw new IOException("JPEG编码失败");
                         byte[] data=encoded.toByteArray();lastTimestamp=(timestampBase+now-began)&0xffffffffL;
                         if(saved!=null)saved.write(data);
@@ -405,11 +464,14 @@ public final class MirrorSession {
         finally {
             if(control!=null){try{byte[] p=protocol.bye(lastTimestamp,System.currentTimeMillis());control.send(new DatagramPacket(p,p.length));}catch(Exception ignored){}control.close();control=null;}
             if(video!=null){video.close();video=null;}if(bitmap!=null)bitmap.recycle();
-            if(saved!=null)try{saved.close();}catch(IOException ignored){}source.close();listener.finished();
+            if(saved!=null)try{saved.close();}catch(IOException ignored){}source.close();
+            NotificationBanner.endSession();
+            listener.finished();
         }
     }
     private void runTailing() {
         Bitmap bitmap=null;TailingConnection connection=new TailingConnection(context,route,profile,listener);tailing=connection;
+        NotificationBanner.beginSession();
         try {
             if(stopped)return;
             connection.start();if(stopped)return;
@@ -421,6 +483,7 @@ public final class MirrorSession {
                 now=SystemClock.elapsedRealtime();
                 if(now>=next) {
                     if(source.draw(canvas,paint,frames)) {
+                        NotificationBanner.draw(canvas,profile.width(),profile.height());
                         encoded.reset();if(!bitmap.compress(Bitmap.CompressFormat.JPEG,profile.jpegQuality(),encoded))throw new IOException("JPEG编码失败");
                         connection.send(encoded.toByteArray());frames++;source.submitted();
                     }
@@ -434,7 +497,7 @@ public final class MirrorSession {
                 LockSupport.parkNanos(1000000);
             }
         }catch(Exception e){if(!stopped)listener.log("台铃投屏失败："+e.getClass().getSimpleName()+" / "+e.getMessage());}
-        finally{connection.close();tailing=null;if(bitmap!=null)bitmap.recycle();source.close();listener.finished();}
+        finally{NotificationBanner.endSession();connection.close();tailing=null;if(bitmap!=null)bitmap.recycle();source.close();listener.finished();}
     }
     private boolean placeholder(Canvas canvas,int width,int height) {
         canvas.drawColor(0xFF05070F);
@@ -476,4 +539,207 @@ public final class MirrorSession {
         }
     }
     private static int clamp(int n){return Math.max(0,Math.min(255,n));}
+
+    // ------------------------------------------------ 编码器选择（逐级放宽）
+
+    /** 一档候选：档位、编码器名、格式、是否 Surface 输入、实际画布尺寸、给人看的说明。 */
+    private static final class EncoderPlan {
+        final int rung;final String name;final MediaFormat format;final boolean surface;
+        final int width;final int height;final String note;
+        EncoderPlan(int rung,String name,MediaFormat format,boolean surface,int width,int height,String note) {
+            this.rung=rung;this.name=name;this.format=format;this.surface=surface;
+            this.width=width;this.height=height;this.note=note;
+        }
+    }
+
+    /**
+     * 组装候选列表，按“越靠前越标准”排序。strict=0 带 profile/level，
+     * 1 去掉 profile/level，2 再去掉 latency/最大B帧这类可选键。
+     */
+    /** 这台编码器自己声不声明支持 CBR。不声明就别往格式里塞，否则整档匹配不上。 */
+    private static boolean supportsCbr(String name) {
+        if(name==null)return false;
+        try {
+            for(MediaCodecInfo info:new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
+                if(!info.isEncoder()||!name.equals(info.getName()))continue;
+                return info.getCapabilitiesForType("video/avc").getEncoderCapabilities()
+                        .isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
+            }
+        } catch(Throwable ignored) {}
+        return false;
+    }
+
+    private static MediaFormat withCbr(MediaFormat format,boolean cbr) {
+        if(cbr) {
+            try {format.setInteger(MediaFormat.KEY_BITRATE_MODE,MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);} catch(Throwable ignored) {}
+        }
+        return format;
+    }
+
+    private MediaFormat videoFormat(int width,int height,int fps,int bitrate,int color,int level) {
+        MediaFormat format=MediaFormat.createVideoFormat("video/avc",width,height);
+        format.setInteger(MediaFormat.KEY_COLOR_FORMAT,color);
+        format.setInteger(MediaFormat.KEY_BIT_RATE,bitrate);
+        format.setInteger(MediaFormat.KEY_FRAME_RATE,fps);
+        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,2);
+        if(level==0) {
+            format.setInteger(MediaFormat.KEY_PRIORITY,0);
+            format.setInteger(MediaFormat.KEY_LATENCY,1); // Encoder hint; actual support is device dependent.
+            if(Build.VERSION.SDK_INT>=29)format.setInteger(MediaFormat.KEY_MAX_B_FRAMES,0);
+            format.setInteger(MediaFormat.KEY_PROFILE,MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
+            int avcLevel=avcLevel();
+            format.setInteger(MediaFormat.KEY_LEVEL,avcLevel==30?MediaCodecInfo.CodecProfileLevel.AVCLevel3:avcLevel==31?MediaCodecInfo.CodecProfileLevel.AVCLevel31:MediaCodecInfo.CodecProfileLevel.AVCLevel4);
+        }
+        return format;
+    }
+
+    private List<EncoderPlan> encoderPlans(int width,int height,int fps,int bitrate) {
+        List<EncoderPlan> plans=new ArrayList<>();
+        int surface=MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface;
+        int flexible=MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible;
+        // 第 1 档：标准配置（和以前完全一致），能匹配上就不往下走。
+        String name=match(videoFormat(width,height,fps,bitrate,surface,0));
+        boolean cbr=supportsCbr(name);
+        plans.add(new EncoderPlan(1,name,withCbr(videoFormat(width,height,fps,bitrate,surface,0),cbr),true,width,height,
+                cbr?"标准配置 · CBR 峰值受控":"标准配置"));
+        if(name==null) {
+            // 第 1 档就挂了：先把这台手机的编码器能力摊开，日志里一看就知道被哪条拒的。
+            dumpEncoders(width,height);
+        }
+        // 第 2 档：去掉 Baseline/Level 的硬要求（很多国产 ROM 只声明 High）。
+        String name2=match(videoFormat(width,height,fps,bitrate,surface,1));
+        boolean cbr2=supportsCbr(name2);
+        plans.add(new EncoderPlan(2,name2,withCbr(videoFormat(width,height,fps,bitrate,surface,1),cbr2),true,width,height,
+                cbr2?"去掉 profile/level · CBR 峰值受控":"去掉 profile/level"));
+        // 第 3 档：再去掉 latency / 最大 B 帧这类可选键。
+        plans.add(new EncoderPlan(3,match(videoFormat(width,height,fps,bitrate,surface,2)),videoFormat(width,height,fps,bitrate,surface,2),true,width,height,"去掉可选编码参数"));
+        // 第 4 档：高度向上对齐 16（516 → 528）：不少硬件编码器只接受 16 对齐的 Surface 尺寸。
+        int alignedHeight=(height+15)/16*16;
+        if(alignedHeight!=height) {
+            String name4=match(videoFormat(width,alignedHeight,fps,bitrate,surface,2));
+            boolean cbr4=supportsCbr(name4);
+            plans.add(new EncoderPlan(4,name4,withCbr(videoFormat(width,alignedHeight,fps,bitrate,surface,2),cbr4),true,width,alignedHeight,
+                    "高度对齐 16（"+alignedHeight+"）"+(cbr4?" · CBR":"") ));
+        }
+        // 第 5 档：软件编码器兜底，画面正确但会慢，至少先投得出去。
+        for(String software:softwareEncoders()) {
+            plans.add(new EncoderPlan(5,software,videoFormat(width,height,fps,bitrate,surface,2),true,width,height,"软件编码器 "+software));
+        }
+        // 第 6/7 档：退回旧的 YUV 输入通路（Surface 完全不可用时）。
+        plans.add(new EncoderPlan(6,match(videoFormat(width,height,fps,bitrate,flexible,1)),videoFormat(width,height,fps,bitrate,flexible,1),false,width,height,"YUV 输入（去 profile/level）"));
+        plans.add(new EncoderPlan(7,match(videoFormat(width,height,fps,bitrate,flexible,2)),videoFormat(width,height,fps,bitrate,flexible,2),false,width,height,"YUV 输入（去可选参数）"));
+        return plans;
+    }
+
+    private int avcLevel() {
+        return profile.avcLevel();
+    }
+
+    /**
+     * 本机编码器吃不吃这个尺寸（只看“能不能 Surface 编码 + 支不支持这个尺寸”，不带 profile 之类的附加要求）。
+     * 问答不了就返回 true，让调用方保持原样：宁可按老路走，也不因为一次误判改掉仪表侧的尺寸。
+     */
+    public static boolean encoderSupports(int width,int height) {
+        try {
+            MediaFormat probe=MediaFormat.createVideoFormat("video/avc",width,height);
+            probe.setInteger(MediaFormat.KEY_COLOR_FORMAT,MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+            if(new MediaCodecList(MediaCodecList.REGULAR_CODECS).findEncoderForFormat(probe)!=null)return true;
+            MediaCodecInfo[] infos=new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos();
+            int encoders=0;
+            for(MediaCodecInfo info:infos) {
+                if(!info.isEncoder())continue;
+                boolean avc=false;
+                for(String type:info.getSupportedTypes())if("video/avc".equalsIgnoreCase(type))avc=true;
+                if(!avc)continue;
+                encoders++;
+                MediaCodecInfo.CodecCapabilities caps=info.getCapabilitiesForType("video/avc");
+                boolean surface=false;
+                for(int format:caps.colorFormats)if(format==MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)surface=true;
+                if(surface && caps.getVideoCapabilities().isSizeSupported(width,height))return true;
+            }
+            return encoders==0;
+        } catch(Throwable t) {
+            return true;
+        }
+    }
+
+    private static String match(MediaFormat format) {
+        try {
+            return new MediaCodecList(MediaCodecList.REGULAR_CODECS).findEncoderForFormat(format);
+        } catch(Throwable t) {
+            return null;
+        }
+    }
+
+    /** isSoftwareOnly 是 API 29 才有的，旧机上按“非硬件”处理，别在这里抛异常。 */
+    private static boolean isSoftwareOnly(MediaCodecInfo info) {
+        if(Build.VERSION.SDK_INT<29)return false;
+        try {
+            return info.isSoftwareOnly();
+        } catch(Throwable t) {
+            return false;
+        }
+    }
+
+    /** 列出可用的软件编码器：优先 Google 那两个通用名字，再按 isSoftwareOnly 兜一遍。 */
+    private static List<String> softwareEncoders() {
+        List<String> result=new ArrayList<>();
+        MediaCodecInfo[] infos;
+        try {
+            infos=new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos();
+        } catch(Throwable t) {
+            return result;
+        }
+        for(MediaCodecInfo info:infos) {
+            if(!info.isEncoder())continue;
+            boolean avc=false;
+            for(String type:info.getSupportedTypes())if("video/avc".equalsIgnoreCase(type))avc=true;
+            if(!avc)continue;
+            String lower=info.getName().toLowerCase(Locale.ROOT);
+            if(lower.contains("google")||lower.contains("android")) {
+                if(!result.contains(info.getName()))result.add(info.getName());
+            }
+        }
+        if(result.isEmpty()) {
+            for(MediaCodecInfo info:infos) {
+                if(!info.isEncoder())continue;
+                boolean avc=false;
+                for(String type:info.getSupportedTypes())if("video/avc".equalsIgnoreCase(type))avc=true;
+                if(avc && isSoftwareOnly(info))result.add(info.getName());
+            }
+        }
+        return result;
+    }
+
+    /** 一次失败就把候选摊开：宽高/帧率范围、码率范围、颜色格式、本尺寸是否支持。 */
+    private void dumpEncoders(int width,int height) {
+        try {
+            MediaCodecInfo[] infos=new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos();
+            int count=0;
+            for(MediaCodecInfo info:infos) {
+                if(!info.isEncoder())continue;
+                boolean avc=false;
+                for(String type:info.getSupportedTypes())if("video/avc".equalsIgnoreCase(type))avc=true;
+                if(!avc)continue;
+                MediaCodecInfo.CodecCapabilities caps=info.getCapabilitiesForType("video/avc");
+                MediaCodecInfo.VideoCapabilities video=caps.getVideoCapabilities();
+                boolean surface=false,flex=false;
+                for(int format:caps.colorFormats) {
+                    if(format==MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)surface=true;
+                    if(format==MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)flex=true;
+                }
+                listener.log("编码器候选 "+info.getName()
+                    +" · 软件="+isSoftwareOnly(info)
+                    +" · 宽="+video.getSupportedWidths()+" 高="+video.getSupportedHeights()
+                    +" · 帧率="+video.getSupportedFrameRates()
+                    +" · 码率="+video.getBitrateRange()
+                    +" · Surface="+surface+" YUV可变形="+flex
+                    +" · 支持 "+width+"×"+height+"="+video.isSizeSupported(width,height));
+                count++;
+            }
+            if(count==0)listener.log("编码器诊断：这台手机没有任何 H.264 编码器");
+        } catch(Throwable t) {
+            listener.log("编码器诊断失败："+t);
+        }
+    }
 }

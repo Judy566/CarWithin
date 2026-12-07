@@ -26,6 +26,12 @@ public final class H264Decoder {
         /** 解好的一帧（ARGB_8888）。注意：Bitmap 会被复用，绘制方必须立即拷贝或同步绘制。 */
         void onBitmap(Bitmap bitmap);
 
+        /**
+         * 直接给出 ARGB 缓冲（libyuv 路径）：接收方自己拷进目标位图，省掉解码器再复制一遍再画一遍。
+         * 缓冲下一帧就会被覆写，接收方必须当场同步拷走。
+         */
+        void onFrameBuffer(java.nio.ByteBuffer buffer, int width, int height);
+
         void onDecoderError(String message);
     }
 
@@ -48,6 +54,20 @@ public final class H264Decoder {
     private long frameIndex;
     private int lastLuma = -1;
 
+    // libyuv 加速路径：一帧一块本地缓冲，靠 copyPixelsFromBuffer 落地，不再逐像素算。
+    private ByteBuffer directBuffer;
+    private boolean fastPath = true;
+    private int fastMisses;
+
+    // 耗时统计：按窗口累计，由调用方每秒取一次，避免每帧打一行日志。
+    private long winStartNs;
+    private long winFrames;
+    private long feedNs;
+    private long renderNs;
+    private long loopNs;
+    private long callbackNs;
+    private long renderMaxNs;
+
     public H264Decoder(Listener listener) {
         this.listener = listener;
     }
@@ -68,6 +88,35 @@ public final class H264Decoder {
         return lastLuma;
     }
 
+    /**
+     * 取走最近一窗口的解码耗时并清零。调用方每秒调一次即可，返回 null 表示这窗口没解出帧。
+     * 三个数分别是：整次解码调用（含 MediaCodec 排空）、YUV→RGB 逐像素循环（含 setPixels）、
+     * 交给界面后的整帧位图拷贝。
+     */
+    public String takeTiming() {
+        if (winFrames <= 0) {
+            return null;
+        }
+        long frames = winFrames;
+        long elapsed = Math.max(1L, System.nanoTime() - winStartNs);
+        String text = String.format(
+                java.util.Locale.ROOT,
+                "解码耗时 %.2f ms/帧（峰 %.2f · YUV 转换 %.2f · 位图拷贝 %.2f）· %.0f fps",
+                feedNs / 1_000_000.0 / frames,
+                renderMaxNs / 1_000_000.0,
+                loopNs / 1_000_000.0 / frames,
+                callbackNs / 1_000_000.0 / frames,
+                frames * 1_000_000_000.0 / elapsed);
+        winFrames = 0;
+        feedNs = 0;
+        renderNs = 0;
+        loopNs = 0;
+        callbackNs = 0;
+        renderMaxNs = 0;
+        winStartNs = 0;
+        return text;
+    }
+
     /** 送一帧（access unit）进来解码。 */
     public void feed(byte[] data, int offset, int length, long ptsUs, int fallbackWidth, int fallbackHeight) {
         if (released || data == null || length <= 0) {
@@ -83,7 +132,9 @@ public final class H264Decoder {
                 }
             }
             queue(data, offset, length, ptsUs);
+            long t0 = System.nanoTime();
             drain();
+            feedNs += System.nanoTime() - t0;
         } catch (Throwable t) {
             listener.onDecoderError("解码异常：" + t);
             release();
@@ -206,6 +257,7 @@ public final class H264Decoder {
     /** 把 YUV 输出转成 Bitmap（复用同一个 Bitmap，避免每帧分配）。 */
     private void render(int index) {
         Image image = null;
+        long tRender = System.nanoTime();
         try {
             image = codec.getOutputImage(index);
         } catch (Throwable ignored) {
@@ -217,7 +269,6 @@ public final class H264Decoder {
             android.graphics.Rect crop = image.getCropRect();
             int w = crop.width();
             int h = crop.height();
-            ensureBitmap(w, h);
             Image.Plane[] planes = image.getPlanes();
             Image.Plane yp = planes[0];
             Image.Plane up = planes[1];
@@ -232,25 +283,72 @@ public final class H264Decoder {
             int vRowStride = vp.getRowStride();
             int vPixStride = vp.getPixelStride();
 
-            long sumY = 0;
-            int idx = 0;
-            for (int y = 0; y < h; y++) {
-                int sourceY = crop.top + y;
-                int yBase = sourceY * yRowStride;
-                int uBase = (sourceY >> 1) * uRowStride;
-                int vBase = (sourceY >> 1) * vRowStride;
-                for (int x = 0; x < w; x++) {
-                    int sourceX = crop.left + x;
-                    int Y = yb.get(yBase + sourceX * yPixStride) & 0xFF;
-                    int U = ub.get(uBase + (sourceX >> 1) * uPixStride) & 0xFF;
-                    int V = vb.get(vBase + (sourceX >> 1) * vPixStride) & 0xFF;
-                    sumY += Y;
-                    argb[idx++] = yuv2rgb(Y, U, V);
+            // 偏移要带上 buffer 自己的 position：JNI 拿到的是缓冲起点，不含 position。
+            // 半平面（NV12/NV21）里 U、V 两个 plane 常共用一块内存、只差 position，
+            // 带上 position 后 native 侧按地址先后就能判出 NV12 还是 NV21。
+            int yOffset = yb.position() + crop.top * yRowStride + crop.left * yPixStride;
+            int uOffset = ub.position() + (crop.top >> 1) * uRowStride + (crop.left >> 1) * uPixStride;
+            int vOffset = vb.position() + (crop.top >> 1) * vRowStride + (crop.left >> 1) * vPixStride;
+
+            // 先试 libyuv（NEON）路径：一步转完整帧，再整块拷进 Bitmap。
+            boolean converted = false;
+            if (fastPath && YuvConverter.available()) {
+                ensureDirectBuffer(w, h);
+                int result = YuvConverter.convert(
+                        yb, yRowStride, yPixStride, yOffset,
+                        ub, uRowStride, uPixStride, uOffset,
+                        vb, vRowStride, vPixStride, vOffset,
+                        directBuffer, w, h, YuvConverter.bitmapByteOrder());
+                if (result == YuvConverter.OK) {
+                    converted = true;
+                    fastMisses = 0;
+                } else if (++fastMisses >= 3) {
+                    // 连续 3 帧都说不支持（步长不匹配之类），就别每帧再白试一次 JNI。
+                    fastPath = false;
                 }
             }
-            lastLuma = (int) (sumY / (long) (w * h));
-            bitmap.setPixels(argb, 0, w, 0, 0, w, h);
-            listener.onBitmap(bitmap);
+            if (!converted) {
+                // 兜底：原来的 Java 逐像素转换，兼容任何奇怪的步长组合。
+                ensureBitmap(w, h);
+                if (argb == null || argb.length < w * h) {
+                    argb = new int[w * h];
+                }
+                long sumY = 0;
+                int idx = 0;
+                for (int y = 0; y < h; y++) {
+                    int sourceY = crop.top + y;
+                    int yBase = sourceY * yRowStride;
+                    int uBase = (sourceY >> 1) * uRowStride;
+                    int vBase = (sourceY >> 1) * vRowStride;
+                    for (int x = 0; x < w; x++) {
+                        int sourceX = crop.left + x;
+                        int Y = yb.get(yBase + sourceX * yPixStride) & 0xFF;
+                        int U = ub.get(uBase + (sourceX >> 1) * uPixStride) & 0xFF;
+                        int V = vb.get(vBase + (sourceX >> 1) * vPixStride) & 0xFF;
+                        sumY += Y;
+                        argb[idx++] = yuv2rgb(Y, U, V);
+                    }
+                }
+                lastLuma = (int) (sumY / (long) (w * h));
+                bitmap.setPixels(argb, 0, w, 0, 0, w, h);
+            }
+            long tLoop = System.nanoTime();
+            if (converted) {
+                listener.onFrameBuffer(directBuffer, w, h);
+            } else {
+                listener.onBitmap(bitmap);
+            }
+            long tEnd = System.nanoTime();
+            loopNs += tLoop - tRender;
+            callbackNs += tEnd - tLoop;
+            renderNs += tEnd - tRender;
+            if (tEnd - tRender > renderMaxNs) {
+                renderMaxNs = tEnd - tRender;
+            }
+            if (winFrames == 0) {
+                winStartNs = tEnd;
+            }
+            winFrames++;
         } finally {
             image.close();
         }
@@ -260,7 +358,16 @@ public final class H264Decoder {
         if (bitmap == null || bitmap.getWidth() != w || bitmap.getHeight() != h) {
             if (bitmap != null) bitmap.recycle();
             bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-            argb = new int[w * h];
+            argb = null; // 走 libyuv 时用不到，别白占 2 MB 堆
+            if (directBuffer != null && directBuffer.capacity() < (long) w * h * 4) directBuffer = null;
+        }
+    }
+
+    /** ARGB_8888 的内存布局正好是 libyuv 的 ARGB 顺序，转完直接整块拷进 Bitmap 即可。 */
+    private void ensureDirectBuffer(int w, int h) {
+        long bytes = (long) w * h * 4;
+        if (directBuffer == null || directBuffer.capacity() < bytes) {
+            directBuffer = ByteBuffer.allocateDirect((int) bytes);
         }
     }
 
@@ -292,6 +399,7 @@ public final class H264Decoder {
             bitmap = null;
             argb = null;
         }
+        directBuffer = null;
         started = false;
         if (codec != null) {
             try {

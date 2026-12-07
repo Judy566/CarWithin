@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.view.MotionEvent
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -75,6 +76,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DateRange
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
@@ -241,6 +243,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         resumed = true
         projection?.onAppForeground()
+        projection?.refreshNotificationAccess()
     }
 
     override fun onPause() {
@@ -295,11 +298,13 @@ class MainActivity : ComponentActivity() {
                     Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding(),
                 ) {
                     val frameWidth = minOf(maxWidth, maxHeight * canvasRatio)
-                    AndroidView(
-                        modifier = Modifier.align(Alignment.Center)
+                    Box(
+                        Modifier.align(Alignment.Center)
                             .width(frameWidth).height(frameWidth / canvasRatio),
-                        factory = { PreviewView(it, service) },
-                    )
+                    ) {
+                        AndroidView(modifier = Modifier.fillMaxSize(), factory = { PreviewView(it, service) })
+                        AndroidView(modifier = Modifier.fillMaxSize(), factory = { NotificationOverlayView(it) })
+                    }
                 }
                 TextButton(onClick = { back() }, modifier = Modifier.align(Alignment.TopStart).statusBarsPadding()) {
                     Text("‹ 完成", color = UiColor.White)
@@ -517,6 +522,13 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                             Page.ABOUT -> {
+                                val logoTaps = remember { intArrayOf(0) }
+                                val logoAt = remember { longArrayOf(0L) }
+                                var notifyWarn by remember { mutableStateOf(false) }
+                                var notifyWarned by remember {
+                                    mutableStateOf(getSharedPreferences("notifications", MODE_PRIVATE)
+                                        .getBoolean("notify_banner_warned", false))
+                                }
                                 Group {
                                     Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                                         Row(
@@ -524,7 +536,43 @@ class MainActivity : ComponentActivity() {
                                             horizontalArrangement = Arrangement.spacedBy(16.dp),
                                         ) {
                                             Image(painterResource(R.drawable.carwithin_ios_icon), null,
-                                                Modifier.size(60.dp).clip(RoundedCornerShape(16.dp)))
+                                                Modifier.size(60.dp).clip(RoundedCornerShape(16.dp))
+                                                    .clickable {
+                                                        if (service?.state?.value?.outputRunning == true) {
+                                                            Toast.makeText(this@MainActivity,
+                                                                "投屏中不响应这个手势，停车后再试",
+                                                                Toast.LENGTH_SHORT).show()
+                                                            return@clickable
+                                                        }
+                                                        val now = System.currentTimeMillis()
+                                                        if (now - logoAt[0] > 5000) logoTaps[0] = 0
+                                                        logoAt[0] = now
+                                                        logoTaps[0]++
+                                                        if (logoTaps[0] < 10) {
+                                                            if (logoTaps[0] >= 6) Toast.makeText(this@MainActivity,
+                                                                "再点 ${10 - logoTaps[0]} 次", Toast.LENGTH_SHORT).show()
+                                                            return@clickable
+                                                        }
+                                                        logoTaps[0] = 0
+                                                        val svc = service ?: return@clickable
+                                                        when {
+                                                            !NotificationAccess.isGranted(this@MainActivity) -> Toast.makeText(
+                                                                this@MainActivity,
+                                                                "未授予通知使用权，投屏时不会显示通知",
+                                                                Toast.LENGTH_LONG).show()
+                                                            svc.state.value.notifyBanner -> {
+                                                                svc.setNotifyBanner(false)
+                                                                Toast.makeText(this@MainActivity,
+                                                                    "通知投屏已关闭", Toast.LENGTH_SHORT).show()
+                                                            }
+                                                            notifyWarned -> {
+                                                                svc.setNotifyBanner(true)
+                                                                Toast.makeText(this@MainActivity,
+                                                                    "通知投屏已开启", Toast.LENGTH_SHORT).show()
+                                                            }
+                                                            else -> notifyWarn = true
+                                                        }
+                                                    })
                                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                                 Text("CarWithin", style = MaterialTheme.typography.titleLarge,
                                                     fontWeight = FontWeight.Bold)
@@ -537,6 +585,30 @@ class MainActivity : ComponentActivity() {
                                         Text("在安卓手机上运行本机 CarLife，并把画面投送到兼容仪表。",
                                             style = MaterialTheme.typography.bodyMedium)
                                     }
+                                }
+                                if (notifyWarn) {
+                                    AlertDialog(
+                                        onDismissRequest = { notifyWarn = false },
+                                        confirmButton = {
+                                            TextButton({
+                                                notifyWarn = false
+                                                notifyWarned = true
+                                                getSharedPreferences("notifications", MODE_PRIVATE)
+                                                    .edit().putBoolean("notify_banner_warned", true).apply()
+                                                service?.setNotifyBanner(true)
+                                                Toast.makeText(this@MainActivity,
+                                                    "通知投屏已开启", Toast.LENGTH_SHORT).show()
+                                            }) { Text("仍然开启") }
+                                        },
+                                        dismissButton = { TextButton({ notifyWarn = false }) { Text("取消") } },
+                                        title = { Text("驾驶中显示通知有风险") },
+                                        text = {
+                                            Text(
+                                                "通知卡片会盖在投屏画面上，骑行中看它会分散注意力。建议只在停车、等待时使用；" +
+                                                    "开启后每条通知显示 3 秒，内容旁人也能看到。",
+                                            )
+                                        },
+                                    )
                                 }
                                 Group("应用更新") {
                                     Setting(
@@ -689,6 +761,7 @@ class MainActivity : ComponentActivity() {
                     ) {
                         if (state.carLifeRunning && showLiveSurface) {
                             AndroidView(modifier = Modifier.fillMaxSize(), factory = { PreviewView(it, service) })
+                            AndroidView(modifier = Modifier.fillMaxSize(), factory = { NotificationOverlayView(it) })
                         } else {
                             Image(painterResource(R.drawable.carwithin_ios_icon), null,
                                 Modifier.size(62.dp).clip(RoundedCornerShape(14.dp)))
@@ -1298,6 +1371,42 @@ private fun Setting(
             tint = if (external) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.size(20.dp),
         )
+    }
+}
+
+/**
+ * 预览上的通知叠加层：预览是解码结果直接贴到 SurfaceView，不经过编码用的 Bitmap，
+ * 所以卡片单独画在这一层上，尺寸跟着预览走，和仪表那份共用同一套计时与队列。
+ */
+private class NotificationOverlayView(context: Context) : android.view.View(context) {
+    private var ticking = false
+    private val ticker = object : Runnable {
+        override fun run() {
+            invalidate()
+            if (NotificationBanner.isShowing()) postDelayed(this, 33) else ticking = false
+        }
+    }
+    private val wake = Runnable {
+        if (!ticking) { ticking = true; post(ticker) }
+    }
+
+    init { setWillNotDraw(false) }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        NotificationBanner.addListener(wake)
+    }
+
+    override fun onDetachedFromWindow() {
+        NotificationBanner.removeListener(wake)
+        removeCallbacks(ticker)
+        ticking = false
+        super.onDetachedFromWindow()
+    }
+
+    override fun onDraw(canvas: android.graphics.Canvas) {
+        if (width <= 0 || height <= 0) return
+        NotificationBanner.draw(canvas, width, height)
     }
 }
 
