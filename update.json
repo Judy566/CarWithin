@@ -1,8 +1,8 @@
 {
-  "versionCode": 114,
-  "versionName": "1.2.3",
-  "apk": "https://github.com/Judy566/CarWithin/releases/download/v1.2.3/CarWithin-1.2.3-release.apk",
-  "sha256": "dc7b0f459fff50428a28b40b78e66c5f67ace8a338b5f792a1d51b732a4cefbb",
-  "notes": "1.2.3：仪表退出投屏页后只停画面、保留控制链，重进投屏页自动恢复送帧并补发关键帧；会话结束只以 Wi-Fi 真断为准；解除 SSID 名字限制，支持任意局域网与回环（配合 MockDash 同机测试）；自动连接改为进前台未连热点立刻发起请求；春风送帧改按目标帧率节拍，不再被仪表 60Hz 拉到 50~60fps。",
+  "versionCode": 127,
+  "versionName": "1.2.16",
+  "apk": "https://github.com/Judy566/CarWithin/releases/download/v1.2.16/CarWithin-1.2.16-release.apk",
+  "sha256": "be2892279830958a69340722bd1415129df94c065f94855d2a239e20c7308722",
+  "notes": "1.2.16：解码出帧改 libyuv（NEON）直写预览位图，去掉一次整帧绘制；编码器七档逐级放宽并增加诊断日志，本机编码器不支持原始尺寸时按 16 对齐后再与仪表协商；仪表回投屏页仍按对齐尺寸应答，不再静默断开；合成画布改用源尺寸、把 516→528 的缩放交给 GL，弱机合成耗时从 30~50ms 降到 5~9ms；编码帧率上限 20fps、关键帧间隔 2 秒、静止补帧 300ms、编码器声明支持时走 CBR；会话失败后不再空转解码，修掉看门狗误报并精简导出日志。",
   "force": false
 }
